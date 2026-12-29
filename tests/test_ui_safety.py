@@ -273,6 +273,25 @@ def test_permission_check_never_prompts_during_health_check():
     assert prompts == [True]
 
 
+@pytest.mark.parametrize("holder, says, never", [
+    ("/Applications/Claude.app/Contents/MacOS/Claude", "Turn on Claude under", "own Python"),
+    ("/Users/me/uv/python/bin/python3.13", "click + and add /Users/me/uv/python/bin/python3.13", "Turn on this app"),
+])
+def test_missing_permission_names_the_program_that_macos_checks(monkeypatch, holder, says, never):
+    monkeypatch.setattr(mac_desk, "permission_holder", lambda: holder)
+    desk = native_stub()
+    desk.ax = SimpleNamespace(AXIsProcessTrusted=lambda: True)
+    desk.quartz = SimpleNamespace(CGPreflightScreenCaptureAccess=lambda: False)
+    [advice] = desk.missing()
+    assert says in advice and "Screen & System Audio Recording" in advice
+    assert never not in advice
+
+
+def test_permission_holder_falls_back_to_this_python(monkeypatch):
+    monkeypatch.setattr(mac_desk.ctypes, "CDLL", lambda _: SimpleNamespace())
+    assert mac_desk.permission_holder() == mac_desk.os.path.realpath(mac_desk.sys.executable)
+
+
 def test_confirmation_bound_to_the_original_window_even_in_the_same_process(quick):
     desk = Verified()
     main = replace(MAIN, identity=object())

@@ -1,5 +1,11 @@
 # Bambu X2D MCP changes
 
+## Unreleased
+
+- Name the program that macOS actually checks when a permission is missing. Under Claude's desktop app that is this connector's Python, not Claude.
+- Offer to list the connector as "Bambu X2D Connector" in macOS privacy settings. `setup.sh` builds a small app in this folder that starts only this server. It needs Apple's command line tools. Without them the entry stays "python3.12". macOS asks for the permissions once more under the new name.
+- Tell assistants to stop and ask for a missing permission. Controlling the screen is a last resort that needs the user's yes.
+
 ## 0.3.1
 
 - Serialize camera access across local clients, retain the initial video packets and close camera sessions cleanly. Reconnect once when a stream stalls. Discard corrupt and late frames.

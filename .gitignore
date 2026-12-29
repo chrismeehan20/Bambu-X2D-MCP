@@ -18,6 +18,7 @@ exports/
 *.3mf
 
 # Local builds and personal files
+/Bambu X2D Connector.app/
 /build/
 /dist/
 *.egg-info/

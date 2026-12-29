@@ -175,7 +175,7 @@ Chat approval relies on your AI client to wait for your answer. The assistant re
 | Status, camera, monitoring and print planning | Available | Available |
 | For starting | One clearly identified, pre-sliced plate in Studio | Confirmed USB drive and a file server presenting the paired printer certificate |
 
-**Regular mode.** Sign in to Studio, select your X2D and keep the Mac awake and unlocked. Use English labels. Allow Accessibility and Screen & System Audio Recording for the host app. If Studio shows a name instead of the full serial, give the printer a unique name, check the serial and register the exact name from Studio. For example, if you named it Workshop X2D, run this in the connector folder.
+**Regular mode.** Sign in to Studio, select your X2D and keep the Mac awake and unlocked. Use English labels. Allow Accessibility and Screen & System Audio Recording for the program that `health_check` names. Under Codex or a terminal that is usually the host app. Claude's desktop app makes each connector responsible for its own permissions, so there it is **Bambu X2D Connector** if `setup.sh` made that app, or this folder's Python if not. The switch beside Claude has no effect on it. If it isn't in the list, click + and add the path that `health_check` shows. If Studio shows a name instead of the full serial, give the printer a unique name, check the serial and register the exact name from Studio. For example, if you named it Workshop X2D, run this in the connector folder.
 
 ```sh
 .venv/bin/python run_server.py --studio-name "Workshop X2D"

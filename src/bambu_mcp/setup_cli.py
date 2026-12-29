@@ -9,13 +9,14 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import tomllib
 from collections.abc import Callable
 from pathlib import Path
 
-from . import connection
+from . import connection, mac_app
 
 NAME = "bambu-x2d"
 HOME = Path(__file__).resolve().parents[2]
@@ -195,7 +196,7 @@ def let_codex_wait(path: Path, *, require_current: bool = False) -> None:
     except (OSError, ValueError, KeyError, TypeError):
         return
     if not isinstance(entry, dict) or (require_current and (
-            entry.get("command") != COMMAND[0] or entry.get("args") != COMMAND[1:])):
+            entry.get("command") != COMMAND[0] or (entry.get("args") or []) != COMMAND[1:])):
         return
     line, header = f"tool_timeout_sec = {CODEX_WAIT}", f"[mcp_servers.{NAME}]"
     if "tool_timeout_sec" in entry or not _ask("Codex stops waiting after 60 seconds, and slicing can take longer. Let it wait "
@@ -222,6 +223,21 @@ def let_codex_wait(path: Path, *, require_current: bool = False) -> None:
     print("Done. Backup of the old settings:", backup.name)
 
 
+def offer_named_app() -> None:
+    """Start the server through an app with its own name, if this Mac can make one. Otherwise keep starting Python."""
+    target = mac_app.command(HOME)
+    if not Path(target[0]).exists() and not _ask(
+            f"\nList this connector as \"{mac_app.NAME}\" in macOS privacy settings, instead of as Python? macOS asks for its "
+            "permissions again under that name.", True):
+        return
+    if mac_app.build(HOME) is None:
+        print("Couldn't make the named app, so macOS will list this connector as Python. For the app, install Apple's command line "
+              "tools with  xcode-select --install  and run setup.sh again.")
+        return
+    COMMAND[:] = target
+    print(f"Made {mac_app.NAME}.app in this folder.")
+
+
 def run(config: Path, health: Callable[[bool], dict]) -> int:
     person = connection.at_terminal()
     print("X2D connector", connection.version())
@@ -242,6 +258,8 @@ def run(config: Path, health: Callable[[bool], dict]) -> int:
     # Pairing has already tested the camera if authorized. A separate check needs --check --camera.
     code = report(health(False))
     if person:
+        if sys.platform == "darwin":
+            offer_named_app()
         print()
         failed = [] if add_to_claude_app(CLAUDE_CONFIG) is not False else ["the Claude app"]
         for tool, label, options in (("claude", "Claude Code", ["--transport", "stdio", "--scope", "user"]),
