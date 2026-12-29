@@ -1,0 +1,4 @@
+interface:
+  display_name: "Bambu X2D"
+  short_description: "Prepare, check and control prints on a paired X2D"
+  default_prompt: "Use $bambu-x2d to compare supports and show me the best plate before printing."

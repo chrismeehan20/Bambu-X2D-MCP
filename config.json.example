@@ -1,0 +1,17 @@
+{
+  "printer": {
+    "ip": "",
+    "serial": "",
+    "studio_name": "",
+    "access_code": ""
+  },
+  "use_bambu_studio_access_code": true,
+  "allow_discovery": true,
+  "allow_camera": true,
+  "allow_gui": true,
+  "confirm_print_on_mac": false,
+  "confirm_custom_gcode": false,
+  "model_dir": "",
+  "export_dir": "",
+  "undo_history_depth": 15
+}

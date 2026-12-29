@@ -1,0 +1,38 @@
+# Python / venv
+.venv/
+__pycache__/
+*.pyc
+.python-version
+
+# Local state and secrets — NEVER commit these.
+# config.json: printer IP, serial, access code.
+config.json
+# Local logs and preset cache.
+.cache/
+# projects/: your sliced models and undo history.
+projects/
+exports/
+.printer.lock
+.pytest_cache/
+*.3mf
+
+# Local builds and personal files
+/build/
+/dist/
+*.egg-info/
+*.log
+*.backup-*
+config.json.*
+!config.json.example
+.env
+.env.*
+.DS_Store
+*.stl
+*.step
+*.stp
+*.obj
+*.gcode
+*.gcode.*
+*.pem
+*.key
+attic/

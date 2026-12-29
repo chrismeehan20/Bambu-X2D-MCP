@@ -1,0 +1,44 @@
+[project]
+name = "bambu-x2d-mcp"
+version = "0.3.0"
+description = "MCP server for preparing Bambu Lab X2D prints, reading the printer's status and controlling it from Claude Code or Codex"
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "av>=16",
+    "cryptography>=46",
+    "matplotlib>=3.11.2",
+    "mcp[cli]>=2.3.0",
+    "numpy>=2.5.5",
+    "paho-mqtt>=2.2.0",
+    "pillow>=11",
+    "pydantic>=2",
+    "pyobjc-framework-applicationservices>=11; sys_platform == 'darwin'",
+    "pyobjc-framework-quartz>=11; sys_platform == 'darwin'",
+    "pyobjc-framework-vision>=11; sys_platform == 'darwin'",
+    "trimesh>=5.2.2",
+]
+
+[project.urls]
+Repository = "https://github.com/chrismeehan20/Bambu-X2D-MCP"
+Issues = "https://github.com/chrismeehan20/Bambu-X2D-MCP/issues"
+
+[tool.uv.build-backend]
+module-name = "bambu_mcp"
+
+[project.scripts]
+bambu-x2d-mcp = "bambu_mcp.server:main"
+
+[build-system]
+requires = ["uv_build>=0.13.9,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
