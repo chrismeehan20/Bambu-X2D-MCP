@@ -17,6 +17,7 @@ import tomllib
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
+from functools import cache
 from pathlib import Path
 
 from . import debuglog, mac_permissions, printer as prn
@@ -176,12 +177,17 @@ def _serial(value: str) -> str:
     return value.strip().upper()
 
 
+@cache
 def version() -> str:
-    """The version in this folder's pyproject.toml, which is the code that runs."""
+    """Keep the version loaded at startup even if the files are upgraded underneath a running client."""
     try:
         return tomllib.loads((HOME / "pyproject.toml").read_text())["project"]["version"]
     except (OSError, ValueError, KeyError):
-        return "unknown"
+        from importlib.metadata import PackageNotFoundError, version as installed
+        try:
+            return installed("bambu-x2d-mcp")
+        except PackageNotFoundError:
+            return "unknown"
 
 
 def may_control(cfg: dict) -> bool:

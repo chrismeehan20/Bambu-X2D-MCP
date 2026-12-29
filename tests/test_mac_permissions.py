@@ -84,3 +84,82 @@ def test_network_diagnostics_are_conditional_even_if_status_failed(monkeypatch, 
     for text in (hint, check["what_to_do"]):
         assert "Local Network" in text and "Bambu X2D Connector" in text
         assert "/Users/" not in text and "Turn on" not in text
+
+
+@pytest.mark.parametrize("ax,screen,status", [
+    (True, True, "ok"), (True, False, "missing"), (False, True, "missing"),
+    (False, False, "missing"), (None, True, "unavailable"), (False, None, "unavailable")])
+def test_studio_preflight_uses_independent_native_reads_only(monkeypatch, ax, screen, status):
+    monkeypatch.setattr(health, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(permissions, "permission_holder", lambda: PROGRAM)
+
+    def read_ax():
+        if ax is None:
+            raise RuntimeError("private diagnostic")
+        return ax
+
+    quartz = SimpleNamespace(CGRequestScreenCaptureAccess=lambda: pytest.fail("permission prompt"))
+    if screen is not None:
+        quartz.CGPreflightScreenCaptureAccess = lambda: screen
+    desk = SimpleNamespace(ax=SimpleNamespace(AXIsProcessTrusted=read_ax), quartz=quartz)
+    monkeypatch.setattr(mac_desk, "MacDesk", lambda: desk)
+    monkeypatch.setattr(slicer, "studio_gui_instances", lambda: pytest.fail("Automation"))
+    monkeypatch.setattr(connection, "status", lambda _: pytest.fail("network"))
+    result = health._studio_permissions(True)
+    assert result == {"owner": "Bambu X2D Connector", "accessibility": ax, "screen_recording": screen, "status": status}
+    assert "/Users/" not in str(result)
+
+
+@pytest.mark.parametrize("platform,enabled", [("darwin", False), ("linux", True)])
+def test_skipped_preflight_avoids_all_native_apis(monkeypatch, platform, enabled):
+    monkeypatch.setattr(health, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.setattr(permissions, "permission_holder", lambda: pytest.fail("identity lookup"))
+    monkeypatch.setattr(mac_desk, "MacDesk", lambda: pytest.fail("native probe"))
+    assert health._studio_permissions(enabled) == {
+        "status": "skipped", "owner": None, "accessibility": None, "screen_recording": None}
+
+
+def test_unknown_owner_or_missing_native_support_never_prompts(monkeypatch):
+    monkeypatch.setattr(health, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(permissions, "permission_holder", lambda: None)
+
+    def unavailable():
+        raise ImportError("private diagnostic")
+
+    monkeypatch.setattr(mac_desk, "MacDesk", unavailable)
+    result = health._studio_permissions(True)
+    assert result == {"status": "unavailable", "owner": None, "accessibility": None, "screen_recording": None}
+    control = health._control({"only_bambu_apps_may_control": True}, True, permissions=result)
+    assert control["status"] == "fail" and "Turn on" not in str(control) and "private diagnostic" not in str(control)
+
+
+@pytest.mark.parametrize("route", ["offline", "direct", "regular", "disabled"])
+def test_offline_permissions_visible_but_only_required_for_studio_control(monkeypatch, tmp_path, route):
+    monkeypatch.setattr(health, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(permissions, "permission_holder", lambda: "/usr/local/bin/claude")
+    calls = []
+    desk = SimpleNamespace(ax=SimpleNamespace(AXIsProcessTrusted=lambda: False),
+                           quartz=SimpleNamespace(CGPreflightScreenCaptureAccess=lambda: True))
+    monkeypatch.setattr(mac_desk, "MacDesk", lambda: calls.append(True) or desk)
+    monkeypatch.setattr(slicer, "studio_gui_instances", lambda: [])
+    monkeypatch.setattr(slicer, "BAMBU", tmp_path / "missing")
+    monkeypatch.setattr(slicer, "studio_version", lambda: "test")
+    monkeypatch.setattr(health.profiles, "PresetLibrary", lambda *_: None)
+
+    def status(config):
+        if route == "offline":
+            raise connection.ConfigurationError("offline")
+        nozzle = {"diameter_mm": 0.4, "flow": "standard"}
+        return {"nozzles": {"main": nozzle, "auxiliary": nozzle},
+                "only_bambu_apps_may_control": route == "regular", "usb_drive": True}
+
+    monkeypatch.setattr(connection, "status", status)
+    config = tmp_path / "config.json"
+    config.write_text('{"allow_control": false}' if route == "disabled" else '{"allow_control": true}')
+    result = health.run(config, tmp_path, include_gui=True)
+    assert calls == [True]
+    assert result["studio_permissions"] == {
+        "owner": "claude", "accessibility": False, "screen_recording": True, "status": "missing"}
+    assert result["capabilities"]["printer_control"] == {
+        "offline": "skipped", "regular": "warn", "direct": "ok", "disabled": "skipped"}[route]
+    assert ("Turn on claude" in str(result)) == (route == "regular")

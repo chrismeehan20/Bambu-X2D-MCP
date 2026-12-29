@@ -1,9 +1,12 @@
 # Bambu X2D MCP changes
 
-## Unreleased
+## 0.3.2
 
 - Identify the program responsible for macOS permissions when possible. On an inconclusive lookup, ask the user to verify the program in the macOS prompt.
 - Offer a locally signed **Bambu X2D Connector** launcher for Claude Desktop. Keep verified builds in Application Support and retain existing registrations if a new build fails. Claude Code and Codex keep their Python commands and custom settings.
+- Use the X2D icon in Finder and the Codex skill. Sign the icon with the launcher and verify it when reusing an existing build.
+- Report Accessibility and Screen Recording separately in `health_check`, even when the printer is offline. Use `--check-permissions` for a local check. The verified launcher can request each entry separately with `--request-screen-recording` or `--request-accessibility`.
+- Report the connector version loaded at startup in both the MCP handshake and health checks, so clients still running older code can be identified after an upgrade.
 - Pause only the action that requires a missing permission. Keep AI print starts inside the connector’s review and approval flow in both modes. General screen assistance requires consent and is limited to navigation and diagnosis.
 
 ## 0.3.1

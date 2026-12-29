@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from PIL import Image
 
 from bambu_mcp import mac_app
 
@@ -91,6 +92,11 @@ def test_launcher_passes_stdio_arguments_and_status(program):
     assert (done.stdout, done.returncode) == ("['--check', 'a b'] hello\n", 3)
     info = plistlib.loads((program.parents[1] / "Info.plist").read_bytes())
     assert info["CFBundleExecutable"] == program.name == info["CFBundleName"]
+    assert info["NSDocumentsFolderUsageDescription"] and "System Events" in info["NSAppleEventsUsageDescription"]
+    icon = program.parents[1] / "Resources" / info["CFBundleIconFile"]
+    assert icon.name == "X2D.icns" and icon.read_bytes() == mac_app.ICON.read_bytes()
+    with Image.open(icon) as image:
+        assert image.format == "ICNS" and len(image.info["sizes"]) > 1
 
 
 @needs_cc
@@ -125,7 +131,33 @@ def test_moved_checkout_builds_side_by_side_and_keeps_previously_registered_app(
     assert calls.count("cc") == 2 and not list(old.parent.parent.glob(".build-*"))
 
 
-@pytest.mark.parametrize("case", ["changed_stamp", "file", "link", "missing_executable", "bad_signature"])
+def test_existing_checks_signature_without_creating_an_app_or_folders(home):
+    folder, calls = home
+    with pytest.raises(mac_app.BuildError, match="No launcher"):
+        mac_app.existing(folder)
+    assert not (Path.home() / "Library").exists() and calls == []
+    app = mac_app.build(folder)
+    calls.clear()
+    assert mac_app.existing(folder) == app and calls == ["codesign"]
+
+
+def test_changed_icon_gets_a_separate_signed_build(home, monkeypatch):
+    folder, calls = home
+    old = mac_app.build(folder)
+    original = mac_app.ICON.read_bytes()
+    updated = folder / mac_app.ICON.name
+    updated.write_bytes(b"new icon")
+    monkeypatch.setattr(mac_app, "ICON", updated)
+    with pytest.raises(mac_app.BuildError, match="No launcher"):
+        mac_app.existing(folder)
+    new = mac_app.build(folder)
+    assert new != old and calls.count("cc") == 2
+    assert (old / "Contents/Resources/X2D.icns").read_bytes() == original
+    assert (new / "Contents/Resources/X2D.icns").read_bytes() == updated.read_bytes()
+
+
+@pytest.mark.parametrize("case", ["changed_stamp", "changed_icon", "linked_icon", "file", "link",
+                                  "missing_executable", "bad_signature"])
 def test_unrecognized_or_broken_bundle_is_never_overwritten(home, case, monkeypatch):
     folder, calls = home
     app = mac_app.build(folder)
@@ -133,6 +165,12 @@ def test_unrecognized_or_broken_bundle_is_never_overwritten(home, case, monkeypa
     marker.write_text("keep")
     if case == "changed_stamp":
         (app / mac_app.STAMP).write_bytes(b"\xff")
+    elif case == "changed_icon":
+        (app / "Contents/Resources/X2D.icns").write_bytes(b"unexpected")
+    elif case == "linked_icon":
+        icon = app / "Contents/Resources/X2D.icns"
+        icon.unlink()
+        icon.symlink_to(mac_app.ICON)
     elif case in ("file", "link"):
         saved = app.rename(app.parent / "saved")
         if case == "file":
@@ -144,6 +182,8 @@ def test_unrecognized_or_broken_bundle_is_never_overwritten(home, case, monkeypa
     else:
         monkeypatch.setattr(mac_app, "_run", lambda *_: (_ for _ in ()).throw(mac_app.BuildError("invalid")))
     calls.clear()
+    with pytest.raises(mac_app.BuildError):
+        mac_app.existing(folder)
     with pytest.raises(mac_app.BuildError):
         mac_app.build(folder)
     assert "cc" not in calls and marker.read_text() == "keep"

@@ -32,7 +32,7 @@ The tests set temporary paths before package imports. They use disposable models
 | `test_studio_buttons.py`, `test_studio_cards.py`, `test_studio_focus.py`, `test_studio_open.py` | Synthetic colour and tray readings, option recognition, guarded mouse events and process selection |
 | `test_ui_safety.py` | Studio identity, focus, labels, spool order, ambiguous actions, dialog and desktop behavior with stand-ins |
 | `test_connection_safety.py` | Pairing, authorization, telemetry, setup and health checks |
-| `test_mac_app.py`, `test_launcher_setup.py`, `test_mac_permissions.py` | Disposable launcher builds, signature checks, upgrade failures, separate client registrations and permission guidance. The real build tests use the C compiler when available and ad-hoc signing on macOS. |
+| `test_mac_app.py`, `test_launcher_setup.py`, `test_mac_permissions.py`, `test_permission_cli.py` | Disposable launcher builds, icon and signature checks, upgrade failures, separate client registrations, read-only diagnostics and simulated permission requests. The real build tests use the C compiler when available and ad-hoc signing on macOS. |
 | `test_slice_safety.py` | Archive limits, revision checks, events, temperature parsing, checksums and bounded previews |
 | `test_stdio.py` | Two actual MCP server processes, negotiated capabilities, structured output, errors, PNG preview, concurrent edits and history |
 

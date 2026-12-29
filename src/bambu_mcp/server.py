@@ -58,7 +58,7 @@ dbg.setup()
 
 PRINTER = "Bambu Lab X2D 0.4 nozzle"  # when Studio's own selection can't be read
 
-mcp = MCPServer("bambu-x2d", instructions=(
+mcp = MCPServer("bambu-x2d", version=connection.version(), instructions=(
     "Tools for Bambu Studio projects on a Bambu Lab X2D, and its live status. Projects live in the server's "
     "workspace; the user's own files are never modified. Refer to objects by name (or a unique part of it); "
     "object ids can change after auto_arrange/auto_orient. After layout changes call render_preview to check.\n"
@@ -3019,10 +3019,16 @@ def _approve_in_terminal(path: Path) -> None:
 
 def main() -> None:
     import argparse
-    parser = argparse.ArgumentParser(description="Bambu Lab X2D MCP server")
+    parser = argparse.ArgumentParser(description="Bambu Lab X2D MCP server", allow_abbrev=False)
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--setup", action="store_true", help="pair the printer, run all checks and add the server to your apps")
     group.add_argument("--check", action="store_true", help="test local and paired capabilities")
+    group.add_argument("--check-permissions", action="store_true",
+                       help="inspect this process's Studio permissions without contacting the printer or Studio")
+    group.add_argument("--request-screen-recording", dest="permission", action="store_const", const="screen_recording",
+                       help="ask macOS for screen access from the installed Claude Desktop launcher")
+    group.add_argument("--request-accessibility", dest="permission", action="store_const", const="accessibility",
+                       help="ask macOS for Accessibility access from the installed Claude Desktop launcher")
     group.add_argument("--pair", action="store_true", help="find and pair your printer")
     group.add_argument("--chat-only", action="store_true", help="use chat approval for prints and custom G-code imports")
     group.add_argument("--control", choices=("on", "off"), help="let assistants start and control prints, or not")
@@ -3039,6 +3045,21 @@ def main() -> None:
     if args.new_printer and not args.pair:
         parser.error("--new-printer goes with --pair")
     try:
+        if args.check_permissions or args.permission:
+            from . import setup_cli
+            gui = connection.enabled(_config(), "allow_gui")
+            permissions = health._studio_permissions(gui)
+            if permissions["status"] == "skipped":
+                print("Studio permissions are available to check on macOS with allow_gui enabled.")
+            else:
+                setup_cli.report_permissions(permissions)
+                if args.permission and permissions[args.permission] is False:
+                    setup_cli.request_permission(permissions["owner"], args.permission)
+                    permissions = health._studio_permissions(gui)
+                    setup_cli.report_permissions(permissions)
+                    if permissions[args.permission] is False:
+                        print("After allowing access in System Settings, quit and reopen the client to check again.")
+            raise SystemExit(0 if permissions["status"] == "ok" else 2)
         if args.setup:
             from . import setup_cli
             raise SystemExit(setup_cli.run(CONFIG, _health))

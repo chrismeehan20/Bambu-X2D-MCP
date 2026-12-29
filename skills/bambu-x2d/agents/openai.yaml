@@ -1,4 +1,6 @@
 interface:
   display_name: "Bambu X2D"
+  icon_small: "./assets/x2d-small.png"
+  icon_large: "./assets/x2d.png"
   short_description: "Prepare, check and control prints on a paired X2D"
   default_prompt: "Use $bambu-x2d to compare supports and show me the best plate before printing."

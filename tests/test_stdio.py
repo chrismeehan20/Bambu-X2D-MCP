@@ -30,6 +30,7 @@ def test_stdio_discovery_errors_images_and_concurrent_clients(api, tmp_path):
                 session = await stack.enter_async_context(ClientSession(reader, writer))
                 init = await session.initialize()
                 assert init.server_info.name == "bambu-x2d"
+                assert init.server_info.version == api.connection.version() != "unknown"
                 clients.append(session)
 
             tools = {t.name: t for t in (await session.list_tools()).tools}

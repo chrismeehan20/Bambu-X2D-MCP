@@ -145,6 +145,7 @@ def run(config: Path, cache: Path, include_camera: bool = False, include_gui: bo
         checks.append(_c("x2d_presets", FAIL, str(e), "Open Bambu Studio and check that the X2D presets are installed.",
                          "profiles.py find_system_dir() / resolve()"))
 
+    permissions = _studio_permissions(include_gui)
     checks.append(_studio_window(include_gui))
 
     # Pairing is local-only. An unpaired server remains useful for preparing and slicing projects.
@@ -176,7 +177,7 @@ def run(config: Path, cache: Path, include_camera: bool = False, include_gui: bo
         checks.append(_c("printer_status", FAIL, f"Could not read the X2D report ({type(e).__name__})."))
 
     if may:
-        checks.append(_control(report, include_gui, cfg))
+        checks.append(_control(report, include_gui, cfg, permissions))
         checks.append(_print_confirmation(cfg, include_gui))
     if include_ftps:
         checks.append(_ftps(config, cfg, report))
@@ -197,7 +198,22 @@ def run(config: Path, cache: Path, include_camera: bool = False, include_gui: bo
                              "Check LAN Only Liveview and close other viewers before retrying."))
     else:
         checks.append(_c("printer_camera", SKIP, "Camera check was not requested."))
-    return _finish(checks, versions, cache)
+    # Informational for an unpaired printer, offline operation and direct Developer Mode.
+    # Only the regular-mode control check depends on these permissions.
+    return {**_finish(checks, versions, cache), "studio_permissions": permissions}
+
+
+def _studio_permissions(include_gui: bool) -> dict:
+    """Preflight independently of printer reachability, Studio windows and Automation."""
+    if not include_gui or sys.platform != "darwin":
+        return {"status": SKIP, "owner": None, "accessibility": None, "screen_recording": None}
+    try:
+        from .mac_desk import MacDesk
+        desk = MacDesk()
+    except Exception:
+        # The host can still be identified if native support is not installed.
+        return mac_permissions.preflight(None, None)
+    return mac_permissions.preflight(getattr(desk, "ax", None), getattr(desk, "quartz", None))
 
 
 def _studio_window(include_gui: bool) -> dict:
@@ -275,7 +291,8 @@ def _print_confirmation(cfg: dict, include_gui: bool) -> dict:
     return _c("print_confirmation", OK, "Starting a print requires a second confirmation on the Mac.")
 
 
-def _control(report: dict | None, include_gui: bool, cfg: dict | None = None) -> dict:
+def _control(report: dict | None, include_gui: bool, cfg: dict | None = None,
+             permissions: dict | None = None) -> dict:
     """Which way prints can be started and stopped. Presses and sends nothing."""
     if report is None:
         return _c("printer_control", SKIP, "Needs the printer's status first.")
@@ -292,11 +309,13 @@ def _control(report: dict | None, include_gui: bool, cfg: dict | None = None) ->
     if sys.platform != "darwin" or not include_gui:
         return _c("printer_control", WARN, "The printer takes commands only from Bambu's apps, and Studio can't be used from here.")
     try:
-        from .mac_desk import MacDesk
         name = connection.studio_name(cfg or {})
-        missing = MacDesk().missing()
+        permissions = permissions or _studio_permissions(include_gui)
+        missing = mac_permissions.missing(permissions)
     except Exception as e:  # noqa: BLE001
         return _c("printer_control", FAIL, str(e))
+    if permissions["status"] == "unavailable":
+        return _c("printer_control", FAIL, "Could not verify Studio control permissions.", " ".join(missing))
     if missing:
         return _c("printer_control", WARN, "The printer takes commands only from Bambu's apps, so Studio's buttons have to be "
                   "pressed. macOS doesn't allow that yet.", " ".join(missing))

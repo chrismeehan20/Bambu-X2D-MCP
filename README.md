@@ -1,3 +1,5 @@
+<img align="right" src="skills/bambu-x2d/assets/x2d.png" width="100" alt="X2D app icon">
+
 # Bambu X2D MCP
 
 Prepare and compare Bambu Studio projects, check the actual plate against a paired Bambu Lab X2D, and control prints through Claude Code or Codex on macOS. The connector works with regular mode and LAN Only with Developer Mode.
@@ -52,6 +54,21 @@ Claude Desktop can run a local connector under its own macOS permission entry. T
 The launcher starts the Python interpreter and server in this checkout. Keep the checkout in place. Setup signs the app locally and verifies it before registration. It stores each build under `~/Library/Application Support/Bambu X2D MCP/Launchers/` so that syncing the checkout won't modify the signed app. Setup reuses an unchanged, verified build. Moving the checkout or changing the launcher can create a separate build and require new permissions.
 
 Building a new launcher needs Apple's command line tools. If the build fails, setup explains which step failed and keeps any existing Desktop registration. For a first installation you can choose Python instead. After switching launchers, quit Claude Desktop completely, reopen it and run `health_check` there.
+
+#### Check the launcher's permissions
+
+1. If you installed the connector in Documents, macOS may ask to let **Bambu X2D Connector** read that folder. Local Network covers communication with the printer. Studio may also need **Automation → System Events**.
+2. Run `health_check` from the affected client. Its `studio_permissions` result identifies the program when possible and reports Accessibility and Screen Recording separately, even with the printer offline. A value of `null` means the check couldn't determine access. A Studio timeout alone does not mean a permission is missing.
+3. For a missing permission, open **System Settings → Privacy & Security** and select **Accessibility** or **Screen & System Audio Recording**. If the launcher is missing from the list, use **+** to add the exact app shown by setup. For screen access use the upper list, above **System Audio Recording Only**. Quit and reopen Claude Desktop, then run `health_check` again.
+
+If Accessibility shows an enabled switch but the launcher still reports missing access after a rebuild, the entry can refer to an older signature. Check the app path in Claude Desktop's registration. Remove just the stale connector entry with **−**, then add the current app from that path and turn it on.
+
+For a local check without contacting the printer or Studio, run `.venv/bin/python run_server.py --check-permissions` from the checkout. This checks the terminal's permission owner. To request a missing entry for the launcher itself, type `open -n` followed by a space in Terminal, drag the verified **Bambu X2D Connector.app** from Finder into the command and append one of the following options.
+
+- ` --args --request-screen-recording` asks for screen access.
+- ` --args --request-accessibility` asks for Accessibility.
+
+Only you can approve the macOS request. Ordinary permission checks never request either privilege.
 
 ## Optional AI skill
 

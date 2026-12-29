@@ -28,7 +28,39 @@ CODEX_WAIT = 900
 EXIT = {"ok": 0, "warn": 2, "fail": 1}
 
 
+def report_permissions(check: dict) -> None:
+    """Report the current client's permissions independently of printer connectivity."""
+    states = {True: "allowed", False: "missing", None: "unknown"}
+    owner = check["owner"] or "unverified program"
+    print(f"Studio permissions for {owner} — Accessibility {states[check['accessibility']]}, "
+          f"Screen & System Audio Recording {states[check['screen_recording']]}.")
+
+
+def request_permission(owner: str | None, permission: str) -> None:
+    """Request only the specified privilege for the verified launcher, never for a terminal."""
+    from . import mac_permissions
+    from .mac_desk import MacDesk
+
+    if permission not in ("screen_recording", "accessibility"):
+        raise ValueError("Unsupported permission.")
+    if (owner != mac_app.NAME or
+            mac_permissions.permission_holder() != mac_app.command(mac_app.existing(connection.HOME))[0]):
+        flag = "--request-" + permission.replace("_", "-")
+        raise ValueError(f"Run {flag} through the installed {mac_app.NAME}.app.")
+    desk = MacDesk()
+    try:
+        if permission == "screen_recording":
+            desk.quartz.CGRequestScreenCaptureAccess()
+        else:
+            desk.ax.AXIsProcessTrustedWithOptions({desk.ax.kAXTrustedCheckOptionPrompt: True})
+    except Exception as exc:
+        raise RuntimeError("Could not request access from macOS. Check System Settings.") from exc
+
+
 def report(res: dict) -> int:
+    permissions = res.get("studio_permissions")
+    if permissions and permissions["status"] != "skipped":
+        report_permissions(permissions)
     for c in res["checks"]:
         print(f"{c['status'].upper():8} {c['check']}: {c['detail']}")
         if c.get("what_to_do"):

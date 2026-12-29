@@ -81,16 +81,10 @@ class MacDesk:
 
     def missing(self, *, request: bool = False) -> list[str]:
         """Inspect permissions without prompting, unless explicitly asked during a control request."""
-        out = []
-        if not self.ax.AXIsProcessTrusted():
-            out.append(mac_permissions.advice("Accessibility", missing=True))
-        allowed = getattr(self.quartz, "CGPreflightScreenCaptureAccess", None)
-        if not allowed or not allowed():
-            if request and allowed:
-                self.quartz.CGRequestScreenCaptureAccess()
-            out.append(mac_permissions.advice("Screen & System Audio Recording", missing=True) +
-                       " After changing this permission, quit and reopen the client so it can read Studio's Send window.")
-        return out
+        report = mac_permissions.preflight(self.ax, self.quartz)
+        if request and report["screen_recording"] is False:
+            self.quartz.CGRequestScreenCaptureAccess()
+        return mac_permissions.missing(report)
 
     @staticmethod
     def pause(seconds: float) -> None:
