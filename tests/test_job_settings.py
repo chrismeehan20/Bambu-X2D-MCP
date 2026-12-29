@@ -181,8 +181,8 @@ class SettingsDesk(Verified):
             return [ui.Word(label, 10, 20 * i, 60, 20 * i + 12) for i, label in enumerate(self.picker)]
         return [*super().words(picture), *(w for _, w in self.options())]
 
-    def click(self, window, x, y):
-        super().click(window, x, y)
+    def click(self, window, x, y, *, deadline=None):
+        super().click(window, x, y, deadline=deadline)
         if window == PICKER:
             assert y == 46
             self.lines[3] = "A2"
@@ -221,7 +221,9 @@ def test_studio_can_apply_and_verify_settings_remotely(api, pair, quick, monkeyp
     assert list(desk.selected.values()) == ["On", "On", "Off"]
     send = ("click", SEND.title, 632, 616)
     assert send not in desk.log
-    assert api.start_print("Sample", confirm=card["confirm"])[0]["status"] == "sent"
+    reply = api.start_print("Sample", confirm=card["confirm"])[0]
+    assert reply["status"] == "not_confirmed"
+    assert "printer_status" in reply["next_step"] and "Do not repeat Send" in reply["next_step"]
     assert desk.log.count(send) == 1 and not pair.files and not pair.sent
 
 

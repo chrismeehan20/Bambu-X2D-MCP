@@ -20,6 +20,7 @@ import socket
 import ssl
 import threading
 import time
+from contextlib import suppress
 from pathlib import Path
 
 import paho.mqtt.client as mqtt
@@ -668,7 +669,9 @@ def summarize(report: dict) -> dict:
     if not fans and not air.get("parts"):
         fans = {"part_cooling": _fan(p.get("cooling_fan_speed")), "auxiliary": _fan(p.get("big_fan1_speed")),
                 "exhaust": _fan(p.get("big_fan2_speed"))}
-    lights = {l.get("node"): l.get("mode") for l in p.get("lights_report", [])}
+    light_rows = p.get("lights_report")
+    lights = {row["node"]: row.get("mode") for row in (light_rows if isinstance(light_rows, list) else [])
+              if isinstance(row, dict) and row.get("node") in ("chamber_light", "chamber_light2")}
     err = p.get("print_error")
     cam = (p.get("ipcam") or {}).get("rtsp_url")
     return {
@@ -694,6 +697,7 @@ def summarize(report: dict) -> dict:
                    else None, "hms": [explain(hms_code(h)) for h in p["hms"]] if isinstance(p.get("hms"), list) else None},
         "wifi_signal": p.get("wifi_signal"),
         "chamber_light": lights.get("chamber_light"),
+        **({"chamber_light2": lights["chamber_light2"]} if "chamber_light2" in lights else {}),
         "usb_drive": _has_usb(p.get("sdcard")),
         # "Commands have to be signed", which only Bambu's own apps can do. Clear in Developer Mode.
         "only_bambu_apps_may_control": _flag(p.get("fun"), 29),
@@ -831,13 +835,24 @@ class _TlsRelay:
         self.srv.settimeout(timeout)
         self.local_port = self.srv.getsockname()[1]
         self._socks: list[socket.socket] = [self.srv, remote]
+        self._lock = threading.Lock()
+        self._drained = threading.Event()
+        # One wall-clock limit across RTSP negotiation and all reads. A steady
+        # trickle of non-video packets must not restart the timeout.
+        self._timer = threading.Timer(timeout, self._stop)
+        self._timer.daemon = True
+        self._timer.start()
         threading.Thread(target=self._run, daemon=True).start()
 
     def _run(self) -> None:
         try:
             here, _ = self.srv.accept()
             self.srv.close()
-            self._socks.append(here)
+            with self._lock:
+                if not self._socks:
+                    here.close()
+                    return
+                self._socks.append(here)
             for sock in (here, self.remote):
                 sock.settimeout(self.timeout)
             threading.Thread(target=self._pump, args=(self.remote, here, None), daemon=True).start()
@@ -845,6 +860,7 @@ class _TlsRelay:
             remote = f"rtsps://{self.ip}:{self.port}".encode()
             self._pump(here, self.remote, _RtspRequests(local, remote))
         except OSError:
+            self._drained.set()
             self.close()
 
     def _pump(self, src, dst, requests: _RtspRequests | None) -> None:
@@ -857,21 +873,32 @@ class _TlsRelay:
         except (OSError, ValueError):
             pass
         finally:
+            if requests is not None:
+                self._drained.set()
             self.close()
 
     def close(self) -> None:
-        for sock in self._socks:
-            try:
+        # PyAV can write TEARDOWN immediately before closing its end. Give
+        # the request pump a chance to forward it and release the camera slot.
+        self._drained.wait(.2)
+        self._stop()
+
+    def _stop(self):
+        self._timer.cancel()
+        with self._lock:
+            sockets, self._socks = self._socks, []
+        for sock in sockets:
+            with suppress(OSError):
                 sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            try:
+            with suppress(OSError):
                 sock.close()
-            except OSError:
-                pass
 
 
 _camera_lock = threading.Lock()
+
+
+class NoCameraFrame(RuntimeError):
+    """A paired camera connection returned no decodable video within the time limit."""
 
 
 def camera_snapshot(ip: str, access_code: str, timeout: float = 20.0, port: int = CAMERA_PORT,
@@ -880,27 +907,60 @@ def camera_snapshot(ip: str, access_code: str, timeout: float = 20.0, port: int 
     from urllib.parse import quote
 
     import av
-    with _camera_lock, _connect_tls(ip, port, _tls(fingerprint), min(timeout, 8.0)) as remote:
-        relay = _TlsRelay(ip, port, timeout, remote)
-        previous_level = av.logging.get_level()
-        av.logging.set_level(av.logging.PANIC)  # PyAV errors can contain the full URL.
-        try:
-            url = f"rtsp://bblp:{quote(access_code, safe='')}@127.0.0.1:{relay.local_port}/streaming/live/1"
-            with av.open(url, options={"rtsp_transport": "tcp", "fflags": "nobuffer"}, timeout=(timeout, timeout)) as c:
-                deadline = time.monotonic() + timeout
-                for frame in c.decode(video=0):
-                    if frame.key_frame or time.monotonic() > deadline:
-                        out = io.BytesIO()
-                        frame.to_image().save(out, "JPEG", quality=88)
-                        return out.getvalue()
-        except Exception as e:  # never put the underlying URL in a returned error or traceback
-            _mlog.warning("Camera decode failed (%s)", type(e).__name__)
-            if "401" in str(e) or "nauthorized" in str(e):
-                raise AuthenticationError("The X2D camera refused the access code. Check it locally.") from None
-        finally:
-            relay.close()
-            av.logging.set_level(previous_level)
-    raise RuntimeError("Connected to the X2D camera, but received no usable frame. Close other viewers and retry.")
+    deadline = time.monotonic() + timeout
+    if not _camera_lock.acquire(timeout=max(0.0, timeout)):
+        raise RuntimeError("A camera read is still in progress.")
+    try:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise NoCameraFrame("The camera check timed out before connecting.")
+        # The TCP connection and the TLS handshake each have a socket timeout.
+        with _connect_tls(ip, port, _tls(fingerprint), min(remaining / 2, 5.0)) as remote:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise NoCameraFrame("The camera took too long to connect.")
+            relay = _TlsRelay(ip, port, remaining, remote)
+            try:
+                return _read_camera_frame(av, relay.local_port, quote(access_code, safe=""), deadline)
+            finally:
+                relay.close()
+    finally:
+        _camera_lock.release()
+
+
+def _read_camera_frame(av, local_port, escaped_code, deadline):
+    previous_level = av.logging.get_level()
+    av.logging.set_level(av.logging.PANIC)  # PyAV errors can contain the full URL.
+    try:
+        url = f"rtsp://bblp:{escaped_code}@127.0.0.1:{local_port}/streaming/live/1"
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise NoCameraFrame("The camera took too long to open.")
+        # Keep the initial video packets used to identify the codec. Discarding
+        # them can mean waiting an entire keyframe interval for a single JPEG.
+        with av.open(url, options={"rtsp_transport": "tcp", "analyzeduration": "500000"},
+                     timeout=(remaining, remaining)) as stream:
+            for frame in stream.decode(video=0):
+                if time.monotonic() >= deadline:
+                    break
+                if getattr(frame, "is_corrupt", False):
+                    continue
+                out = io.BytesIO()
+                frame.to_image().save(out, "JPEG", quality=88)
+                if time.monotonic() < deadline:
+                    return out.getvalue()
+                break
+    except NoCameraFrame:
+        raise
+    except Exception as exc:  # Never include a credential-bearing URL in an error or log.
+        _mlog.warning("Camera decode failed (%s)", type(exc).__name__)
+        if re.search(r"\b(?:401|403|unauthorized|forbidden)\b", str(exc), re.I):
+            raise AuthenticationError("The X2D camera refused the access code. Check it locally.") from None
+        if not isinstance(exc, (TimeoutError, EOFError, av.error.EOFError, av.error.ExitError)):
+            raise RuntimeError("Could not decode the camera stream. Check LAN Only Liveview.") from None
+    finally:
+        av.logging.set_level(previous_level)
+    raise NoCameraFrame("Connected to the X2D camera but received no usable frame. Close other viewers and retry.")
 
 
 class CameraOff(RuntimeError):

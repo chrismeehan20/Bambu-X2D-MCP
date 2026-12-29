@@ -12,6 +12,7 @@ import shlex
 import stat
 import sys
 import tempfile
+import time
 import tomllib
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -26,6 +27,10 @@ class ConfigurationError(RuntimeError):
 
 
 _NO_ANSWER = {errno.ETIMEDOUT, errno.EHOSTUNREACH, errno.ENETUNREACH, errno.EHOSTDOWN, errno.ENETDOWN}
+_CAMERA_WAIT = 3.0
+_CAMERA_BUDGET = 22.0
+_CAMERA_ATTEMPTS = (7.0, 10.0)
+_CAMERA_COOLDOWN = 0.5
 HOME = Path(__file__).resolve().parents[2]
 FEATURES = {"allow_discovery": "finding the printer on the network", "allow_camera": "camera pictures",
             "allow_gui": "opening files in Bambu Studio"}
@@ -75,14 +80,30 @@ def _config(path: Path) -> dict:
 
 
 @contextmanager
-def _locked(path: Path):
+def _locked(path: Path, *, camera: bool = False, deadline: float | None = None):
+    """Serialize independent MCP clients without blocking configuration changes during a camera read."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    name = ".camera.lock" if camera else ".printer.lock"
     flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
-    with os.fdopen(os.open(path.with_name(".printer.lock"), flags, 0o600), "w") as lock:
+    with os.fdopen(os.open(path.with_name(name), flags, 0o600), "w") as lock:
         st = os.fstat(lock.fileno())
         if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
-            raise ConfigurationError("Use a private, regular .printer.lock owned by your account.")
-        fcntl.flock(lock, fcntl.LOCK_EX)
+            raise ConfigurationError(f"Use a private, regular {name} owned by your account.")
+        if camera:
+            end = time.monotonic() + _CAMERA_WAIT
+            if deadline is not None:
+                end = min(end, deadline)
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    left = end - time.monotonic()
+                    if left <= 0:
+                        raise RuntimeError("Another connector client is reading the camera. Try again shortly.") from None
+                    time.sleep(min(.05, left))
+        else:
+            fcntl.flock(lock, fcntl.LOCK_EX)
         yield
 
 
@@ -251,7 +272,8 @@ def set_control(path: Path, on: bool, remember_no: bool = False) -> None:
         print(f"Allow connected assistants to control X2D {before['printer']['paired_serial']}? This is optional.\n"
               "  - This includes starting and stopping prints, changing temperatures, fans and loading filament.\n"
               "  - Review the pre-print check, verify the physical plate and confirm the job before it starts.\n"
-              "  - A camera can miss small things. Check the plate yourself, and don't leave a new print unattended.\n"
+              "  - A camera can miss small things. Check the plate if the view is unclear and watch the first layer.\n"
+              "  - Studio can briefly take focus. BBL preset updates require a separate Install or Cancel choice in chat.\n"
               "  - Stopping from the chat needs this Mac and the network. The printer's own screen always works.")
         if not needs_local_confirmation(before, "confirm_print_on_mac"):
             print("  - Chat-only print confirmation is enabled. No separate approval will appear on the Mac.")
@@ -566,11 +588,12 @@ def _pair_camera(path: Path, device: Device, trusted: str) -> None:
         if not _yes("Trust it too? Your access code is sent to it for one test picture, which isn't kept. [y/N] "):
             print("Camera: not set up. Run --pair again if you want it later.")
             return
-    if _config(path) != before:
-        print("Settings changed. No camera credentials were sent. Pair again to test the camera.")
-        return
     try:
-        prn.camera_snapshot(device.ip, device.code, fingerprint=cam)
+        with _locked(path, camera=True):
+            if _config(path) != before:
+                print("Settings changed. No camera credentials were sent. Pair again to test the camera.")
+                return
+            prn.camera_snapshot(device.ip, device.code, timeout=_CAMERA_ATTEMPTS[-1], fingerprint=cam)
     except Exception as e:  # noqa: BLE001 - status is paired either way
         print(f"Camera: found, but no picture yet ({debuglog.redact_str(str(e))}). Nothing was saved for it.")
         return
@@ -591,6 +614,8 @@ def _learn_camera(device: Device) -> Device:
 
 
 def _read(path: Path, *, camera: bool):
+    deadline = time.monotonic() + _CAMERA_BUDGET if camera else 0.0
+    attempts = 0
     cfg = _config(path)
     device = _resolve(cfg, camera=camera)
 
@@ -598,20 +623,44 @@ def _read(path: Path, *, camera: bool):
         current = _config(path)
         if control_binding(current) != control_binding(cfg):
             raise ConfigurationError("Printer settings changed during the read. Try again.")
-        if camera and (not enabled(current, "allow_camera") or
-                       current.get("printer", {}).get("camera_sha256") != cfg.get("printer", {}).get("camera_sha256")):
+        if camera and (not enabled(current, "allow_camera") or current.get("printer") != cfg.get("printer")
+                       or enabled(current, "allow_discovery") != device.allow_discovery
+                       or _studio_code(current, device.serial) != device.code):
             raise ConfigurationError("Camera settings changed. Discarding the result.")
 
     def read(d: Device) -> tuple:
+        nonlocal attempts
         if not camera:
             return _fetch(d), d
-        d = _learn_camera(d)
-        check_permission()
-        return prn.camera_snapshot(d.ip, d.code, fingerprint=d.camera_sha256), d
+        # Keep the slot through the cooldown, so another client cannot compete with the reconnect.
+        with _locked(path, camera=True, deadline=deadline):
+            check_permission()
+            if not d.camera_sha256 and time.monotonic() + 5 >= deadline:
+                raise prn.NoCameraFrame("The camera read timed out before certificate verification.")
+            d = _learn_camera(d)
+            while True:
+                check_permission()
+                seconds = min(_CAMERA_ATTEMPTS[attempts], deadline - time.monotonic())
+                if seconds <= 0:
+                    raise prn.NoCameraFrame("The camera read timed out before a picture was available.")
+                attempts += 1
+                try:
+                    return prn.camera_snapshot(d.ip, d.code, timeout=seconds, fingerprint=d.camera_sha256), d
+                except prn.NoCameraFrame:
+                    if attempts >= len(_CAMERA_ATTEMPTS) or time.monotonic() + _CAMERA_COOLDOWN >= deadline:
+                        raise
+                    time.sleep(_CAMERA_COOLDOWN)
 
     try:
         result, used = read(device)
     except (OSError, prn.IdentityError) as first:
+        if camera:
+            # Only an address/connectivity failure can justify a DHCP lookup. A pin mismatch,
+            # local lock error or failed second attempt must never start another connection.
+            if (attempts >= len(_CAMERA_ATTEMPTS) or time.monotonic() + 6 >= deadline or not (
+                    isinstance(first, (TimeoutError, ConnectionRefusedError)) or getattr(first, "errno", None) in _NO_ANSWER)):
+                raise
+            check_permission()
         # SSDP results are only candidate addresses. They can never replace the paired identity.
         others = ({row["ip"] for row in _discover() if row["serial"] == device.serial and row["ip"] != device.ip}
                   if device.allow_discovery else set())
@@ -622,10 +671,12 @@ def _read(path: Path, *, camera: bool):
             try:
                 result, used = read(device)
             except ConnectionRefusedError as retry:
-                _check_camera_port(device, camera, retry)
+                if camera and time.monotonic() + 5 < deadline:
+                    _check_camera_port(device, camera, retry)
                 raise
         else:
-            _check_camera_port(device, camera, first)
+            if camera and time.monotonic() + 5 < deadline:
+                _check_camera_port(device, camera, first)
             raise
     # No discovery announcement or certificate probe by itself changes the user's configured IP.
     check_permission()

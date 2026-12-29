@@ -23,7 +23,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from array import array
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from threading import Lock
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -971,8 +971,12 @@ class Project:
                     elif k:
                         settings[k] = md.get("value")
                 for pt in ms.findall("part"):
-                    pn = next((m.get("value") for m in pt.findall("metadata") if m.get("key") == "name"), "")
-                    parts.append({"id": pt.get("id"), "subtype": pt.get("subtype"), "name": pn})
+                    meta = {m.get("key"): m.get("value") for m in pt.findall("metadata")}
+                    part = {"id": pt.get("id"), "subtype": pt.get("subtype") or "normal_part",
+                            "name": meta.get("name") or ""}
+                    if meta.get("extruder"):
+                        part["extruder"] = meta["extruder"]
+                    parts.append(part)
             out.append(ObjectInfo(oid, name, parse_transform(it.get("transform")), comps, pid, settings, parts,
                                   instance, it.get("printable", "1").lower() not in ("0", "false"), ident))
         return out
@@ -1024,11 +1028,18 @@ class Project:
             out.append((mesh, obj.item_transform @ ct, st))
         return out
 
-    def world_vertices(self, obj: ObjectInfo) -> np.ndarray:
-        pts = []
-        for mesh, m, _ in self.meshes_of(obj):
+    def world_parts(self, obj: ObjectInfo) -> Iterator[tuple[dict, np.ndarray]]:
+        """Match each solid's metadata by component ID, independent of the order in model_settings.config."""
+        parts = {p["id"]: p for p in obj.parts}
+        meshes = self.meshes_of(obj, include_modifiers=True)
+        for (_, pid, _), (mesh, m, subtype) in zip(obj.components, meshes, strict=True):
+            if subtype != "normal_part":
+                continue
             v = np.c_[mesh.vertices, np.ones(len(mesh.vertices))] @ m.T
-            pts.append(v[:, :3])
+            yield parts.get(pid, {"id": pid, "name": "", "subtype": subtype}), v[:, :3]
+
+    def world_vertices(self, obj: ObjectInfo) -> np.ndarray:
+        pts = [v for _, v in self.world_parts(obj)]
         return np.vstack(pts) if pts else np.zeros((0, 3))
 
     def bbox(self, obj: ObjectInfo) -> tuple[np.ndarray, np.ndarray]:

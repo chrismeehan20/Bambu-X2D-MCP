@@ -47,8 +47,8 @@ def test_regular_mode_uses_studio_without_an_approval_dialog(api, printer, quick
     desk, path, code = studio_offer(api, printer, monkeypatch)
     assert not printer.sent and not [item for item in desk.log if isinstance(item, tuple)]
     click = desk.click
-    def start(*args):
-        click(*args)
+    def start(*args, **kwargs):
+        click(*args, **kwargs)
         printer.status.update(state="RUNNING", job=path.name)
     desk.click = start
     assert api.start_print("Sample", confirm=code)[-1]["status"] == "started"

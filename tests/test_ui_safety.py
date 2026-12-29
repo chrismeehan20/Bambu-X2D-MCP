@@ -206,6 +206,16 @@ def test_native_click_needs_unobstructed_bound_window_and_focus():
     with pytest.raises(control.ControlError, match="lost focus"):
         desk.click(window, 632, 616)
     desk._focused = lambda _: True
+    rows[0]["kCGWindowLayer"] = 8
+    desk._get = lambda _, key: "AXStandardWindow"
+    with pytest.raises(control.ControlError, match="obscured"):
+        desk._window_id(window)
+    desk._get = lambda _, key: "AXDialog"
+    assert desk._window_id(window) == 3
+    rows[0]["kCGWindowLayer"] = 9
+    with pytest.raises(control.ControlError, match="obscured"):
+        desk._window_id(window)
+    rows[0]["kCGWindowLayer"] = 8
     rows.insert(0, dict(kCGWindowOwnerPID=111, kCGWindowBounds=bounds, kCGWindowNumber=17))
     with pytest.raises(control.ControlError, match="obscured"):
         desk.click(window, 632, 616)

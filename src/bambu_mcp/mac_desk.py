@@ -7,17 +7,22 @@ import subprocess
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 from PIL import Image
 
-from . import slicer
+from . import slicer, studio_focus
 from .control import ControlError
-from .studio_ui import Target, Window, Word
+from .studio_ui import BeforeInput, PRESET_TITLE, Target, Window, Word, _document
 
 KEYS = {"print": (5, "command shift"), "escape": (53, "")}
 POINT, SIZE = 1, 2  # AXValueType
+
+
+class _AXTimeout(ControlError):
+    """A read timed out. A failed identity check must never trigger activation."""
 
 
 @dataclass(frozen=True)
@@ -92,14 +97,32 @@ class MacDesk:
         time.sleep(seconds)
 
     # -------------------------------------------------------------- looking
-    def _get(self, element, name: str):
-        error, value = self.ax.AXUIElementCopyAttributeValue(element, name, None)
-        if error == -25204:  # kAXErrorCannotComplete
-            raise ControlError("Studio didn't respond to macOS Accessibility in time.")
-        return value if error == 0 else None
+    def _get(self, element, name: str, *, deadline=None):
+        # A cold Studio may miss its first read. One extra read may use the
+        # remaining budget. Never repeat an action or set a system-wide timeout.
+        set_timeout = getattr(self.ax, "AXUIElementSetMessagingTimeout", None) if deadline is not None else None
+        for _ in range(2 if set_timeout else 1):
+            if deadline is not None:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                if set_timeout and set_timeout(element, min(2.0, left)) != 0:
+                    raise ControlError("Studio's Accessibility timeout couldn't be set.")
+            try:
+                error, value = self.ax.AXUIElementCopyAttributeValue(element, name, None)
+            finally:
+                if set_timeout:
+                    set_timeout(element, 0.0)
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+            if error != -25204:  # kAXErrorCannotComplete
+                return value if error == 0 else None
+        raise _AXTimeout("Studio didn't respond to macOS Accessibility in time. Bring the intended Studio window "
+                         "forward and check for prompts.")
 
-    def _box(self, element) -> tuple[float, float, float, float] | None:
-        place, size = self._get(element, "AXPosition"), self._get(element, "AXSize")
+    def _box(self, element, *, deadline=None) -> tuple[float, float, float, float] | None:
+        place = self._get(element, "AXPosition", deadline=deadline)
+        size = self._get(element, "AXSize", deadline=deadline)
         if place is None or size is None:
             return None
         try:
@@ -109,24 +132,179 @@ class MacDesk:
             numbers = [re.search(rf"\b{k}:(-?[\d.]+)", str(v)) for k, v in (("x", place), ("y", place), ("w", size), ("h", size))]
             return tuple(float(n[1]) for n in numbers) if all(numbers) else None
 
-    def windows(self) -> list[Window]:
-        out = []
+    def _studio_pids(self) -> list[int]:
+        pids = []
         for running in self.running_app.runningApplicationsWithBundleIdentifier_(slicer.STUDIO_BUNDLE_ID):
             pid, executable = int(running.processIdentifier()), running.executableURL()
             if (pid <= 0 or running.bundleIdentifier() != slicer.STUDIO_BUNDLE_ID or executable is None
                     or Path(str(executable.path())).resolve() != slicer.BAMBU.resolve()):
                 raise ControlError("Studio's application identity couldn't be verified.")
-            app = self.ax.AXUIElementCreateApplication(pid)
-            elements = list(self._get(app, "AXWindows") or [])
+            pids.append(pid)
+        return pids
+
+    def health_pids(self, running) -> list[int]:
+        """Prefer visible clean documents, in front-to-back order. Never use this hint to route input."""
+        eligible = set(self._studio_pids()).intersection(running)
+        q = self.quartz
+        options = q.kCGWindowListOptionOnScreenOnly | q.kCGWindowListExcludeDesktopElements
+        rows = q.CGWindowListCopyWindowInfo(options, q.kCGNullWindowID) or []
+        docs, modal = {}, set()
+        for row in rows:
+            pid = row.get("kCGWindowOwnerPID")
+            if pid not in eligible or row.get("kCGWindowAlpha", 1) <= 0:
+                continue
+            if row.get("kCGWindowLayer") == 8:
+                modal.add(pid)
+            elif not row.get("kCGWindowLayer"):
+                title = row.get("kCGWindowName") or ""
+                docs.setdefault(pid, not title or title.startswith("*"))
+        return sorted((pid for pid in docs if pid not in modal), key=docs.get)
+
+    def _app_windows(self, pid, *, deadline):
+        app = self.ax.AXUIElementCreateApplication(pid)
+        if self._get(app, "AXRole", deadline=deadline) != "AXApplication":
+            raise ControlError("Studio's Accessibility identity couldn't be verified.")
+        windows = self._get(app, "AXWindows", deadline=deadline)
+        if windows is None:
+            raise ControlError("Studio's windows couldn't be read.")
+        return app, list(windows)
+
+    def open_project_menu(self, pid: int, *, deadline=None) -> tuple[int, bool]:
+        """Inspect one verified process directly when System Events cannot see its windows."""
+        end = time.monotonic() + 3 if deadline is None else deadline
+        if not self.ax.AXIsProcessTrusted() or self._studio_pids().count(pid) != 1:
+            return 0, False
+        app, windows = self._app_windows(pid, deadline=end)
+        if not windows:
+            return 0, False
+
+        def read(element, name):
+            return self._get(element, name, deadline=end)
+
+        def child(parent, role, titles=()):
+            if parent is None:
+                return None
+            children = read(parent, "AXChildren") or []
+            if len(children) > 100:
+                return None
+            matches = []
+            for item in children:
+                if read(item, "AXRole") == role and (not titles or read(item, "AXTitle") in titles):
+                    matches.append(item)
+            return matches[0] if len(matches) == 1 else None
+
+        bar = read(app, "AXMenuBar")
+        file_item = child(bar, "AXMenuBarItem", ("File",))
+        menu = child(file_item, "AXMenu")
+        command = child(menu, "AXMenuItem", slicer.OPEN_PROJECT_TITLES)
+        enabled = command is not None and bool(read(command, "AXEnabled"))
+        return len(windows), enabled and time.monotonic() < end
+
+    def bind_document(self, title: str):
+        """Scope subsequent AX reads to the unique, visible review document's process.
+
+        Background Studio instances and CLI slicers may not service AX requests.
+        Still check every window and sheet of the target process before input.
+        """
+        self._review_title = title
+
+    def prefer_job_document(self, title: str):
+        """Narrow a multi-window session only if a unique document matches the running job.
+
+        A title helps find the window. The printer and active job must still be
+        independently verified on Device, with the title bar excluded.
+        """
+        if not title or getattr(self, "_review_title", ""):
+            return
+        self.bind_document(title)
+        if not self._document_pids(self._studio_pids()):
+            self._review_title = ""
+
+    def _visible_document_pids(self, pids, title):
+        q = self.quartz
+        options = q.kCGWindowListOptionOnScreenOnly | q.kCGWindowListExcludeDesktopElements
+        # Quartz bridges PIDs as OC_PythonLong. Store ordinary ints for strict
+        # focus checks, matching the type returned by _studio_pids().
+        return [int(row["kCGWindowOwnerPID"]) for row in q.CGWindowListCopyWindowInfo(options, q.kCGNullWindowID) or []
+                if row.get("kCGWindowOwnerPID") in pids and not row.get("kCGWindowLayer")
+                and _document(row.get("kCGWindowName") or "") == title]
+
+    def shows_document(self, pid: int, title: str) -> bool:
+        """Check a launch candidate without binding subsequent window reads to it."""
+        return bool(title) and self._visible_document_pids(self._studio_pids(), title) == [pid]
+
+    def _document_pids(self, pids):
+        title = getattr(self, "_review_title", "")
+        if not title:
+            return pids
+        hits = self._visible_document_pids(pids, title)
+        if len(hits) > 1:
+            raise ControlError("More than one Studio window has the reviewed name.")
+        return hits
+
+    def select_preset_process(self, pid: int | None) -> int | None:
+        """Narrow reads to one visible Studio configuration dialog, never an arbitrary window."""
+        q = self.quartz
+        pids = self._studio_pids()
+        options = q.kCGWindowListOptionOnScreenOnly | q.kCGWindowListExcludeDesktopElements
+        hits = [int(row["kCGWindowOwnerPID"]) for row in q.CGWindowListCopyWindowInfo(options, q.kCGNullWindowID) or []
+                if row.get("kCGWindowOwnerPID") in pids and row.get("kCGWindowName") == PRESET_TITLE
+                and (pid is None or row["kCGWindowOwnerPID"] == pid)]
+        if len(hits) > 1:
+            raise ControlError("More than one Studio preset prompt is visible. Identify the blocked Studio process first.")
+        self._preset_pid = hits[0] if hits else None
+        return self._preset_pid
+
+    def action_windows(self, expected_pid=None) -> list[Window]:
+        """A background Studio may stop answering AX until activated. Only at the start
+        of an action on a uniquely named job, wake it once and repeat the read from scratch.
+        """
+        try:
+            return self.windows()
+        except _AXTimeout:
+            focus = getattr(self, "_restore", None)
+            if not focus or not focus.can_wake or not getattr(self, "_review_title", ""):
+                raise
+            pid = focus.studio_pid
+            if (not pid or expected_pid not in (None, pid) or
+                    self._document_pids(self._studio_pids()) != [pid]):
+                raise
+            app = self.running_app.runningApplicationWithProcessIdentifier_(pid)
+            if (not app or app.bundleIdentifier() != slicer.STUDIO_BUNDLE_ID or not app.executableURL()
+                    or Path(str(app.executableURL().path())).resolve() != slicer.BAMBU.resolve()
+                    or app.isHidden() or app.isTerminated() or not focus.can_wake()):
+                raise
+            focus.can_wake = None
+            if not app.activateWithOptions_(2):
+                raise
+            # Activation is asynchronous. No AX object from the failed attempt is used.
+            self.pause(0.5)
+            observed = self.windows()
+            if not observed or any(w.pid != pid for w in observed) or app.isTerminated() or studio_focus._front_pid() != pid:
+                raise ControlError("Studio's job window changed or did not come to the front.")
+            return observed
+
+    def windows(self) -> list[Window]:
+        deadline = time.monotonic() + 6
+        out = []
+        pids = self._document_pids(self._studio_pids())
+        if (getattr(self, "_restore", None) and self._restore.studio_pid is None
+                and getattr(self, "_review_title", "") and len(pids) == 1):
+            # Studio can activate its own window on open, including before a preset prompt.
+            self._restore.studio_pid = pids[0]
+        for pid in pids:
+            if getattr(self, "_preset_pid", None) not in (None, pid):
+                continue
+            _, elements = self._app_windows(pid, deadline=deadline)
             for window in elements.copy():
-                for sheet in self._get(window, "AXSheets") or []:
+                for sheet in self._get(window, "AXSheets", deadline=deadline) or []:
                     if sheet not in elements:
                         elements.append(sheet)
             for element in elements:
-                box = self._box(element)
+                box = self._box(element, deadline=deadline)
                 if not box or min(box[2:]) <= 0:
                     raise ControlError("Studio has a window whose bounds couldn't be verified.")
-                out.append(Window(pid, str(self._get(element, "AXTitle") or ""), *box, element))
+                out.append(Window(pid, str(self._get(element, "AXTitle", deadline=deadline) or ""), *box, element))
         return out
 
     def _check(self, window: Window) -> None:
@@ -137,11 +315,26 @@ class MacDesk:
         app = self.ax.AXUIElementCreateApplication(window.pid)
         return self._get(app, "AXFrontmost") and self._get(app, "AXFocusedWindow") == window.identity
 
+    @contextmanager
+    def return_focus(self):
+        with studio_focus.return_to_previous_app() as focus:
+            self._restore = focus
+            try:
+                yield
+            finally:
+                self._restore = None
+
     def _front(self, window: Window) -> None:
         """Raise this exact window. Do this before checking its contents, never after deciding where to click."""
         self._check(window)
+        if getattr(self, "_restore", None) is not None:
+            self._restore.studio_pid = window.pid
         if self._focused(window):
             return
+        running = self.running_app.runningApplicationWithProcessIdentifier_(window.pid)
+        if running is None or running.bundleIdentifier() != slicer.STUDIO_BUNDLE_ID:
+            raise ControlError("Studio's process changed before activation.")
+        running.activateWithOptions_(2)  # NSApplicationActivateIgnoringOtherApps, scoped to this PID
         app = self.ax.AXUIElementCreateApplication(window.pid)
         self.ax.AXUIElementSetAttributeValue(app, "AXFrontmost", True)
         self.ax.AXUIElementPerformAction(window.identity, "AXRaise")
@@ -162,7 +355,12 @@ class MacDesk:
             if point and first is None and row.get("kCGWindowAlpha", 1) > 0:
                 if b["X"] <= point[0] < b["X"] + b["Width"] and b["Y"] <= point[1] < b["Y"] + b["Height"]:
                     first = int(row["kCGWindowNumber"])
-            if row.get("kCGWindowOwnerPID") != window.pid or row.get("kCGWindowLayer"):
+            if row.get("kCGWindowOwnerPID") != window.pid:
+                continue
+            # wxWidgets uses NSModalPanelWindowLevel (8) for Studio's dialogs.
+            # Never match a floating panel to a normal document or an unrelated overlay.
+            layer = row.get("kCGWindowLayer", 0)
+            if layer and (layer != 8 or self._get(window.identity, "AXSubrole") not in {"AXDialog", "AXSystemDialog"}):
                 continue
             off = abs(b["X"] - window.x) + abs(b["Y"] - window.y) + abs(b["Width"] - window.w) + abs(b["Height"] - window.h)
             if off <= 4 and (not row.get("kCGWindowName") or row["kCGWindowName"] == window.title):
@@ -284,15 +482,66 @@ class MacDesk:
             q.CGEventSetFlags(event, flags)
             q.CGEventPostToPid(window.pid, event)
 
-    def click(self, window: Window, x: float, y: float) -> None:
-        """Send a click only to Studio, without moving the user's pointer or raising a stale window."""
-        if not (0 < x < window.w and 0 < y < window.h):
-            raise ControlError("The requested button lies outside Studio's window.")
-        q, point = self.quartz, (window.x + float(x), window.y + float(y))
-        self._window_id(window, point)
-        self._guard(window)
-        for kind in (q.kCGEventLeftMouseDown, q.kCGEventLeftMouseUp):
-            q.CGEventPostToPid(window.pid, q.CGEventCreateMouseEvent(None, kind, point, q.kCGMouseButtonLeft))
+    def click(self, window: Window, x: float, y: float, *, deadline: float | None = None) -> None:
+        """Click one verified control. Studio's custom wx controls ignore PID-only mouse events.
+
+        Recheck the topmost window after hover and immediately before posting the pair.
+        If the user moves the pointer, leave it alone. Never retry a post.
+        """
+        q = self.quartz
+        previous = None
+        attempted = False
+
+        def idle():
+            if any(q.CGEventSourceButtonState(q.kCGEventSourceStateCombinedSessionState, i) for i in range(3)):
+                raise ControlError("Release the mouse buttons before controlling Studio.")
+
+        def at_point():
+            p = q.CGEventGetLocation(q.CGEventCreate(None))
+            return abs(p.x - point[0]) <= 1 and abs(p.y - point[1]) <= 1
+
+        try:
+            if not (0 < x < window.w and 0 < y < window.h):
+                raise ControlError("The requested button lies outside Studio's window.")
+            point = (window.x + float(x), window.y + float(y))
+            wid = self._window_id(window, point)
+            self._guard(window)
+            idle()
+            events = []
+            for kind in (q.kCGEventMouseMoved, q.kCGEventLeftMouseDown, q.kCGEventLeftMouseUp):
+                event = q.CGEventCreateMouseEvent(None, kind, point, q.kCGMouseButtonLeft)
+                if event is None:
+                    raise ControlError("macOS couldn't prepare the click.")
+                q.CGEventSetFlags(event, 0)
+                if kind != q.kCGEventMouseMoved:
+                    q.CGEventSetIntegerValueField(event, q.kCGMouseEventClickState, 1)
+                events.append(event)
+            previous = q.CGEventGetLocation(q.CGEventCreate(None))
+            q.CGEventPost(q.kCGSessionEventTap, events[0])
+            time.sleep(.08)
+            self._guard(window)
+            idle()
+            if self._window_id(window, point) != wid or not at_point():
+                raise ControlError("Studio's window or the pointer changed before the click.")
+            # Accessibility reads and the hover delay can outlive a valid approval.
+            if deadline is not None and time.monotonic() >= deadline:
+                raise ControlError("The Studio check timed out or the confirmation expired. Review it again.")
+            attempted = True
+            q.CGEventPost(q.kCGSessionEventTap, events[1])
+            q.CGEventPost(q.kCGSessionEventTap, events[2])
+        except Exception as exc:
+            if attempted:
+                raise
+            raise BeforeInput(str(exc)) from exc
+        finally:
+            if previous is not None:
+                try:
+                    time.sleep(.1)
+                    idle()
+                    if at_point():
+                        q.CGWarpMouseCursorPosition(previous)
+                except Exception:
+                    pass  # Pointer restoration is best effort and never determines whether a click was sent.
 
 
 def _file_url(path: Path):

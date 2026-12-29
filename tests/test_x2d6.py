@@ -77,11 +77,18 @@ def test_an_empty_search_says_why(api, monkeypatch):
     assert api.discover_printers()["printers"] == [] and "guest Wi-Fi" in api.discover_printers()["note"]
 
 
-def test_a_port_that_is_taken_is_noticed():
+def test_a_port_that_is_taken_is_noticed(monkeypatch):
+    # Studio can already be listening on 2021. Exercise real socket contention
+    # on a temporary port while checking which port discovery would use.
+    listen = prn._listener
+
+    def temporary_listener(requested):
+        assert requested == 2021
+        return listen(port)
+
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as other:  # doesn't share, as some programs don't
-        try:
-            other.bind(("", 2021))
-        except OSError:
-            pytest.skip("port 2021 is in use here")
+        other.bind(("", 0))
+        port = other.getsockname()[1]
+        monkeypatch.setattr(prn, "_listener", temporary_listener)
         assert not prn.can_listen()
     assert prn.can_listen()

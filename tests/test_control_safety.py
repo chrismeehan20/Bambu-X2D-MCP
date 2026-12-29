@@ -229,7 +229,32 @@ def test_replacement_job_does_not_confirm_resume(api, printer, monkeypatch):
     assert not api.control_print("resume")["confirmed"]
 
 
+@pytest.mark.parametrize("regular", [True, False])
+@pytest.mark.parametrize("second", [True, False])
+def test_light_addresses_only_the_reported_chamber_strips(api, printer, report, regular, second):
+    from bambu_mcp import printer as prn
+    raw = report()
+    # The standard X2D fixture also has a work_light. It is not a second chamber strip.
+    if second:
+        raw["print"]["lights_report"].append({"node": "chamber_light2", "mode": "off"})
+    printer.status.update(prn.summarize(raw), only_bambu_apps_may_control=regular)
+    assert api.adjust_printer(light="on")["accepted"] == ["light"]
+    expected = ["chamber_light", "chamber_light2"] if second else ["chamber_light"]
+    assert [cmd["led_node"] for cmd in printer.sent] == expected
+    assert all(cmd["led_mode"] == "on" for cmd in printer.sent)
+
+
+def test_light_does_not_ignore_main_strip_failure(api, printer, monkeypatch):
+    def send(device, kind, body):
+        assert body["led_node"] == "chamber_light"
+        raise control.ControlError("did not find the valid led: chamber_light")
+    monkeypatch.setattr(control, "send", send)
+    result = api.adjust_printer(light="off")
+    assert not result["accepted"] and "chamber_light" in result["failed"]["light"]
+
+
 def test_adjustment_reports_partial_changes_and_stops_batch(api, printer, monkeypatch):
+    printer.status.update(chamber_light="off", chamber_light2="off")
     calls = []
     def send(device, kind, body):
         calls.append(body)
@@ -374,3 +399,46 @@ def test_toolpath_checked_against_control_limits(api, printer, checked, heater):
     plate["toolpath"][heater + "_max_c"] = control.LIMITS[heater] + 1
     result = api._compare_with_printer(plate)
     assert not result["ready"] and any("connector limit" in p for p in result["problems"])
+
+
+@pytest.mark.parametrize("delay", [0, 1])
+def test_preflight_rechecks_dark_frame_and_keeps_job_authorization_separate(api, printer, monkeypatch, delay):
+    import io
+    from PIL import Image
+    import numpy as np
+    from bambu_mcp import bed_review
+    def jpeg(pixels):
+        stream = io.BytesIO()
+        Image.fromarray(pixels).save(stream, format="JPEG")
+        return stream.getvalue()
+    bright = jpeg(np.random.default_rng(42).integers(70, 145, (360, 640), dtype=np.uint8))
+    images = iter([jpeg(np.zeros((360, 640), dtype=np.uint8)), bright])
+    monkeypatch.setattr(api.connection, "camera", lambda *_: next(images))
+    monkeypatch.setattr(bed_review.time, "sleep", lambda *_: None)
+    printer.status["chamber_light"] = "off"
+    called = []
+    original = api._live
+    reads = []
+
+    def delayed_report(binding):
+        status = original(binding)
+        if called:
+            reads.append(True)
+            if len(reads) <= delay:
+                return {**status, "chamber_light": "off"}
+        return status
+
+    monkeypatch.setattr(api, "_live", delayed_report)
+
+    def illuminate(device, on, second=False):
+        called.append((on, second))
+        printer.status["chamber_light"] = "on"
+    monkeypatch.setattr(control, "light", illuminate)
+    frame, review = offer(api)
+    assert frame.data == bright and called == [(True, False)]
+    assert len(reads) > delay
+    assert review["bed_review"]["visibility"] == "reviewable"
+    assert review["bed_review"]["lamp"] == "turned_on"
+    assert "Inspect the live camera frame" in review["next_step"]
+    assert "clear yes in the chat" in review["next_step"]
+    assert not printer.files and not printer.sent

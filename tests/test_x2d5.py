@@ -282,7 +282,7 @@ def person(config, monkeypatch, report):
             raise ConnectionRefusedError
         return state.camera
 
-    def snapshot(ip, code, *, fingerprint):
+    def snapshot(ip, code, *, fingerprint, timeout=None):
         state.sent.append(fingerprint)
         if state.picture is None:
             raise printer.AuthenticationError("no")

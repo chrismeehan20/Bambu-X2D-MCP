@@ -13,6 +13,7 @@ config.json
 projects/
 exports/
 .printer.lock
+.camera.lock
 .pytest_cache/
 *.3mf
 

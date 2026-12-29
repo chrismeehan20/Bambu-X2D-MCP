@@ -80,7 +80,7 @@ def test_each_feature_is_on_unless_turned_off(config, monkeypatch, off):
 
 def test_camera_learns_only_the_certificate_already_confirmed(config, monkeypatch):
     modify(config, printer={"camera_sha256": ""})
-    monkeypatch.setattr(prn, "camera_snapshot", lambda ip, code, *, fingerprint: fingerprint.encode())
+    monkeypatch.setattr(prn, "camera_snapshot", lambda ip, code, *, fingerprint, timeout=None: fingerprint.encode())
     monkeypatch.setattr(prn, "certificate_fingerprint", lambda *_a, **_k: "e" * 64)
     with pytest.raises(conn.ConfigurationError, match="--pair"):
         conn.camera(config)
@@ -222,7 +222,7 @@ def test_camera_confirmed_closed_vs_dhcp(config, monkeypatch):
     modify(config, allow_discovery=False)
     calls = []
 
-    def snapshot(ip, code, *, fingerprint):
+    def snapshot(ip, code, *, fingerprint, timeout=None):
         assert fingerprint == "b" * 64
         calls.append(ip)
         if ip == IP:

@@ -17,6 +17,7 @@ from .control import ControlError, Unconfirmed
 
 SEND_TITLE = "Send print job"
 STOP_TITLE = "Cancel print"
+PRESET_TITLE = "Configuration update"
 GREEN = (0, 174, 66)
 
 
@@ -62,12 +63,25 @@ class Target:
                 and value == name)
 
 
+class BeforeInput(ControlError):
+    """The native click failed before either mouse event was posted."""
+
+
 class Refused(ControlError):
     """A prompt or mismatch. Never answer an unexpected question for the user."""
 
     def __init__(self, message: str, picture=None):
         super().__init__(message)
         self.picture = picture
+
+
+class PresetQuestion(Refused):
+    """An unanswered prompt. Only the separate preset review can authorize a choice."""
+
+    def __init__(self, window, picture):
+        super().__init__(f"Studio is showing a preset update. Inspect it with studio_preset_update(process_id={window.pid}) "
+                         "and ask the user to choose Install or Cancel in chat.", picture)
+        self.pid = window.pid
 
 
 class AfterPress(Refused, Unconfirmed):
@@ -108,6 +122,8 @@ def _windows(desk, main: Window, dialog: Window | None = None, observed: list[Wi
             windows.remove(expected)
     if windows:
         other = windows[0]
+        if len(windows) == 1 and other.title == PRESET_TITLE:
+            raise PresetQuestion(other, _picture(desk, other))
         raise Refused(f"Studio is showing {other.title!r}. Answer it in Studio, then try again.", _picture(desk, other))
 
 
@@ -132,29 +148,47 @@ def _click_text(desk, window: Window, text: str, words: list[Word], picture, bot
     return True
 
 
+def _srgb(picture):
+    """screencapture stores display RGB. Compare Studio colors in sRGB, including on wide-gamut displays."""
+    color = picture.convert("RGB")
+    profile = picture.info.get("icc_profile")
+    if profile:
+        from io import BytesIO
+        from PIL import ImageCms
+        try:
+            source = ImageCms.ImageCmsProfile(BytesIO(profile))
+            return ImageCms.profileToProfile(color, source, ImageCms.createProfile("sRGB"), outputMode="RGB")
+        except (ImageCms.PyCMSError, OSError, TypeError, ValueError) as exc:
+            raise Refused("Studio's display color profile couldn't be read.", picture) from exc
+    return color
+
+
+def _green_bands(occupied):
+    """Half-open ranges of contiguous rows or columns containing green pixels."""
+    edges = np.flatnonzero(np.diff(np.r_[False, occupied, False]))
+    return zip(edges[::2], edges[1::2])
+
+
 def green_button(picture, window: Window, words=()) -> tuple[float, float] | None:
     """Centre in window points of the one enabled green button, if its size and position fit."""
     sx, sy = picture.width / window.w, picture.height / window.h
     if not math.isclose(sx, sy, rel_tol=0.01):
         return None
-    pixels = np.asarray(picture.convert("RGB"), dtype=np.int16)
     top = int(picture.height * 0.7)
-    mask = (np.abs(pixels[top:] - GREEN) <= 45).all(axis=2)
-    # Small option labels above Send use the same green. Exclude only their text bounds.
-    for w in words:
-        if (w.text.strip().lower() in ("auto", "on", "off") and w.confidence >= 0.85
-                and 0 < w.x1 - w.x0 < 44 * sx and 0 < w.y1 - w.y0 < 22 * sy):
-            mask[max(0, math.floor(w.y0) - top):max(0, math.ceil(w.y1) - top),
-                 max(0, math.floor(w.x0)):math.ceil(w.x1)] = False
-    ys, xs = np.nonzero(mask)
-    if not len(xs):
-        return None
-    x0, x1 = xs.min() / sx, (xs.max() + 1) / sx
-    y0, y1 = (ys.min() + top) / sy, (ys.max() + top + 1) / sy
-    solid = len(xs) / (sx * sy * (x1 - x0) * (y1 - y0))
-    if not (55 <= x1 - x0 <= 150 and 20 <= y1 - y0 <= 48 and solid > 0.6 and x0 > window.w * 0.5):
-        return None
-    return (x0 + x1) / 2, (y0 + y1) / 2
+    pixels = np.asarray(_srgb(picture.crop((0, top, picture.width, picture.height))), dtype=np.int16)
+    mask = (np.abs(pixels - GREEN) <= 45).all(axis=2)
+    # Option outlines and links are green too. Require one solid button across the entire footer.
+    point = None
+    for y0, y1 in _green_bands(mask.any(axis=1)):
+        if (y1 - y0) / sy < 20:
+            continue
+        for x0, x1 in _green_bands(mask[y0:y1].any(axis=0)):
+            if (x1 - x0) / sx < 55 or mask[y0:y1, x0:x1].mean() <= 0.6:
+                continue
+            if point is not None or x0 <= picture.width / 2 or (y1 - y0) / sy > 48 or (x1 - x0) / sx > 150:
+                return None
+            point = float(x0 + x1) / (2 * sx), float(y0 + y1 + 2 * top) / (2 * sy)
+    return point
 
 
 # ------------------------------------------------------------------ the Send window
@@ -236,9 +270,12 @@ def _differences(seen: dict, want: dict) -> list[str]:
 
 def _open(desk, title: str, want: dict, end: float) -> tuple[Window, Window]:
     """The exact, clean sliced file only. Never re-slice it or send repeated shortcuts while Studio is busy."""
-    load_end = min(end, time.monotonic() + 20)
+    if hasattr(desk, "bind_document"):
+        desk.bind_document(title)
+    load_end = min(end, time.monotonic() + 35)
     while time.monotonic() < load_end:
-        found = [w for w in desk.windows() if _named(_document(w.title), title)]
+        observed = desk.action_windows(want.get("pid")) if hasattr(desk, "action_windows") else desk.windows()
+        found = [w for w in observed if _named(_document(w.title), title)]
         if len(found) > 1:
             raise Refused("The Studio window for this job is ambiguous. Review it again.")
         if found:
@@ -260,13 +297,21 @@ _OPTION_LABELS = {"bed_leveling": "Auto Bed Leveling", "flow_calibration": "Flow
 def _option_change(picture, dialog, words, key, requested):
     """Find the requested segment only when this whole English option control is legible."""
     title = _OPTION_LABELS[key]
-    headings = [w for w in words if _same(w.text, title) or (
-        key == "flow_calibration" and re.fullmatch(r"Flow Dynamics(?: Cal\w*)?(?:…|\.\.\.)", w.text.strip(), re.I))]
+
+    def matches_heading(text):
+        if _same(text, title):
+            return True
+        partial = re.fullmatch(r"(Flow Dynamics Cal[a-z]*)(?:…|\.\.\.)", text.strip(), re.I)
+        return key == "flow_calibration" and partial and title.casefold().startswith(partial[1].casefold())
+
+    headings = [w for w in words if matches_heading(w.text)]
     problem = f"the {title} controls can't be verified"
     if len(headings) != 1 or not headings[0].confidence >= 0.85:
         raise Refused(problem, picture)
     h = headings[0]
     scale = picture.width / dialog.w
+    if not math.isclose(scale, picture.height / dialog.h, rel_tol=0.01):
+        raise Refused(problem, picture)
     # Studio uses two columns. Never match a neighbouring option or another row.
     choices = [w for w in words if w.text.strip().lower() in ("auto", "on", "off") and w.x0 > h.x1
                and w.x1 < h.x0 + 340 * scale and abs(w.y0 + w.y1 - h.y0 - h.y1) < 12 * scale]
@@ -282,7 +327,9 @@ def _option_change(picture, dialog, words, key, requested):
 
     def selected(w):
         box = tuple(round(n) for n in (w.x0, w.y0, w.x1, w.y1))
-        pixels = np.asarray(picture.crop(box).convert("RGB"), dtype=np.int16)
+        if not (0 <= box[0] < box[2] <= picture.width and 0 <= box[1] < box[3] <= picture.height):
+            raise Refused(problem, picture)
+        pixels = np.asarray(_srgb(picture.crop(box)), dtype=np.int16)
         return np.count_nonzero((np.abs(pixels - GREEN) <= 58).all(axis=2)) >= 4 * scale**2
 
     active = [i for i, word in enumerate(choices) if selected(word)]
@@ -337,19 +384,112 @@ def _choose_slot(desk, main, dialog, target):
     _windows(desk, main, dialog)
 
 
+def _caption_and_cards(desk, picture, dialog, words, job, want) -> list[Word] | None:
+    """Read the short labels in Studio's two-column Send layout, independently of dropdown icons.
+
+    The top stripe of a material card is the sliced colour. The lower row is the assigned AMS tray.
+    Never infer filament numbers by reading order: Studio groups cards by nozzle.
+    Return None if this layout needs card readback and any AMS assignment is unverifiable.
+    """
+    scale = picture.width / dialog.w
+    if not math.isclose(scale, picture.height / dialog.h, rel_tol=0.01):
+        return None
+    out = list(words)
+    for i, line in enumerate(words):
+        # Vision can join the edit pencil to the unchanged .gcode filename.
+        if (line.y1 < picture.height * .21 and line.confidence >= .9
+                and re.fullmatch(re.escape(job) + r"\.gcode\s+[0OQ_./⌕✎]{1,3}", line.text.strip())):
+            box = (round(line.x0 - 4 * scale), round(line.y0 - 5 * scale),
+                   round(line.x1 - 19 * scale), round(line.y1 + 5 * scale))
+            if 0 <= box[0] < box[2] <= picture.width and 0 <= box[1] < box[3] <= picture.height:
+                caption = desk.words(picture.crop(box))
+                if len(caption) == 1 and caption[0].confidence >= .9 and caption[0].text == job + ".gcode":
+                    out[i] = Word(caption[0].text, *box, caption[0].confidence)
+
+    if (not any(_same(w.text, "Filament") for w in out)
+            or not any(_same(w.text, "Main Nozzle") for w in out)):
+        return out  # Older layouts use explicit numbered assignments.
+    ids, colors = want.get("filaments") or [], want.get("colors") or {}
+    slots = want.get("slots") or []
+    if not ids or len(ids) != len(slots):
+        return None
+    # External feeds and AMS HT use named labels, not A1–D4 cards. Keep their
+    # original text for the existing explicit nozzle and slot checks.
+    trays = {n for n, slot in zip(ids, slots) if re.fullmatch(r"[A-D][1-4]", slot)}
+    if not trays:
+        return out
+    if any(not re.fullmatch(r"#[a-fA-F0-9]{6}(?:[Ff]{2})?", colors.get(k) or "") for k in ids):
+        return None
+    rgb = {n: np.array(list(bytes.fromhex(colors[n][1:7])), dtype=np.int16) for n in ids}
+    headers = [w for w in out if w.confidence >= .9 and re.fullmatch(
+        r"PLA|PETG|ABS|ASA|TPU|PA|PC|PVA|HIPS", w.text.strip(), re.I)]
+    if len(headers) != len(ids):
+        return None
+    replacements = {}
+    assigned = set()
+    for header in headers:
+        x, y = round((header.x0 + header.x1) / (2 * scale)), round((header.y0 + header.y1) / (2 * scale))
+
+        def region(a, b, c, d):
+            return tuple(round(v * scale) for v in (x + a, y + b, x + c, y + d))
+
+        if not (30 < x < dialog.w - 30 and .25 * dialog.h < y < .72 * dialog.h):
+            return None
+        stripes = [np.asarray(_srgb(picture.crop(region(a, -5, a + 8, 5))), dtype=np.int16)
+                   for a in (-26, 18)]
+        matches = [n for n, color in rgb.items() if all(
+            np.mean((np.abs(stripe - color) <= 12).all(axis=2)) >= .85 for stripe in stripes)]
+        if len(matches) != 1 or matches[0] in assigned:
+            return None
+        number = matches[0]
+        assigned.add(number)
+        if number not in trays:
+            continue
+        # Isolate just the tray code between the reel icon and disclosure arrow.
+        candidates = [(i, w) for i, w in enumerate(out)
+                      if abs((w.x0 + w.x1) / (2 * scale) - (x + 8)) < 9
+                      and abs((w.y0 + w.y1) / (2 * scale) - (y + 23)) < 5]
+        if len(candidates) != 1:
+            return None
+        index, line = candidates[0]
+        match = re.fullmatch(r"([A-D][1-4])(?:\s*[VYv∨⌄▾▼])?", line.text.strip())
+        if not match or line.confidence < .9 or index in replacements:
+            return None
+        box = region(-6, 10, 14, 36)
+        slot = desk.words(picture.crop(box))
+        if len(slot) != 1 or slot[0].confidence < .9 or slot[0].text != match[1]:
+            return None
+        replacements[index] = Word(f"{number}: {match[1]}", *box, slot[0].confidence)
+    # Any duplicate, extra or explicitly numbered label elsewhere is still present for _differences.
+    return [replacements.get(i, w) for i, w in enumerate(out)]
+
+
 def _inspect(desk, main: Window, dialog: Window, want: dict, *, prepare=False):
     _windows(desk, main, dialog)
     picture = desk.picture(dialog)
     words = desk.words(picture)
     target = getattr(desk, "target", None)
     job = want.get("job") or _document(main.title)
+    words = _caption_and_cards(desk, picture, dialog, words, job, want)
+    if words is None:
+        # A reel icon can look like a filament number in full-window OCR. Never
+        # fall back to that reading after the independent card check failed.
+        _windows(desk, main, dialog)
+        return picture, None, ["Studio's filament card colours and tray labels couldn't be verified"], []
     seen = read_send_window(words, job, target)
+    if (seen["filaments"] and None not in seen["filaments"] and want.get("colors")
+            and sorted(seen["filaments"]) == want.get("filaments")):
+        seen["slots"] = [slot for _, slot in sorted(zip(seen["filaments"], seen["slots"]))]
+        seen["filaments"] = sorted(seen["filaments"])
     changes = _slot_changes(words, seen, want) if prepare and target else []
     expected = {**want, "job": job, "target": target}
     if changes:
         # Validate everything else before opening a picker. Require all desired slots on the final read.
         expected["slots"] = seen["slots"]
     reasons = _differences(seen, expected)
+    if (want.get("colors") and any(_same(w.text, "Filament") for w in words)
+            and any(_same(w.text, "Main Nozzle") for w in words) and None in seen["filaments"]):
+        reasons.append("Studio's filament card colours and tray labels couldn't be verified")
     for word in words:
         if word.confidence >= 0.75:
             continue
@@ -379,8 +519,19 @@ def _inspect(desk, main: Window, dialog: Window, want: dict, *, prepare=False):
     return picture, point, reasons, changes
 
 
-def _dismiss(desk, main, dialog) -> None:
+def _focus_dialog(desk, main, dialog) -> None:
+    """Only raise our exact, unobstructed dialog before reading it or cancelling."""
     _windows(desk, main, dialog)
+    front = getattr(desk, "_front", None)
+    if front is not None:
+        front(dialog)
+        _windows(desk, main, dialog)
+        if not desk._focused(dialog):
+            raise Refused("Studio lost focus before the dialog could be checked. Nothing was sent.")
+
+
+def _dismiss(desk, main, dialog) -> None:
+    _focus_dialog(desk, main, dialog)
     desk.keys(dialog, "escape")
     end = time.monotonic() + 5
     while any(w.pid == main.pid and _same(w.title, SEND_TITLE) for w in desk.windows()):
@@ -399,6 +550,7 @@ def _review(desk, title: str, want: dict, end: float, keep_open: bool):
             if time.monotonic() >= end:
                 break
             desk.pause(2)
+            _focus_dialog(desk, main, dialog)
             picture, point, reasons, changes = _inspect(desk, main, dialog, want, prepare=True)
             if reasons:
                 continue
@@ -442,31 +594,39 @@ def send(desk, title: str, want: dict) -> None:
     """Verify twice, including after the final live status check. Never retry an uncertain press."""
     end = min(time.monotonic() + 90, want.get("until", math.inf))
     _, main, dialog = _review(desk, title, want, end, True)
+    attempted = False
     try:
         if want.get("before_send"):
             want["before_send"]()
+        # The live printer check can outlast Studio's focus. Raise before reading,
+        # then revalidate everything. A later focus change must block the click.
+        _focus_dialog(desk, main, dialog)
         picture, point, reasons, _ = _inspect(desk, main, dialog, want)
         if reasons:
             raise Refused(f"Studio's Send window changed: {', and '.join(reasons)}.", picture)
         if time.monotonic() >= end:
             raise Refused("The Studio check timed out or the confirmation expired. Review it again.", picture)
-    except Exception:
+        attempted = True
         try:
-            _dismiss(desk, main, dialog)
-        except (ControlError, OSError):
-            pass
-        raise
-    try:
-        desk.click(dialog, *point)
+            desk.click(dialog, *point, deadline=end)
+        except BeforeInput as exc:
+            attempted = False
+            raise Refused(f"Studio blocked the Send click ({exc}). Nothing was sent.", picture) from exc
         desk.pause(2)
         question = next((w for w in desk.windows() if w.pid == main.pid and w not in (main, dialog)), None)
         if question:
             raise AfterPress(f"Studio is asking something after Send ({question.title!r}). Nothing was answered. Check Studio "
                              "and the printer before trying again.", _picture(desk, question))
-    except Unconfirmed:
-        raise
     except Exception as exc:
-        raise Unconfirmed(f"Couldn't confirm Send in Studio ({exc}). Check the printer before trying again.") from exc
+        if attempted:
+            if isinstance(exc, Unconfirmed):
+                raise
+            raise Unconfirmed(f"Couldn't confirm Send in Studio ({exc}). Check the printer before trying again.") from exc
+        try:
+            _dismiss(desk, main, dialog)
+        except (ControlError, OSError):
+            pass
+        raise
 
 
 # ------------------------------------------------------------------ the Device tab
@@ -476,6 +636,9 @@ def for_job(desk, status: dict, *, before_press=None):
         desk.job = status.get("job")
         desk.state = status.get("state")
         desk.before_press = before_press
+        if (isinstance(desk.job, str) and desk.state in ("RUNNING", "PREPARE", "SLICING", "PAUSE")
+                and hasattr(desk, "prefer_job_document")):
+            desk.prefer_job_document(_job(desk.job))
     return desk
 
 
@@ -522,7 +685,7 @@ def _confirm_stop(desk, main, asked):
 
 def press_job_button(desk, action: str) -> None:
     """Press one enabled button in the paired printer's Device tab. Never guess between Studio windows."""
-    windows = desk.windows()
+    windows = desk.action_windows() if hasattr(desk, "action_windows") else desk.windows()
     if len(windows) != 1 or not windows[0].title or windows[0].title in (SEND_TITLE, STOP_TITLE):
         raise ControlError("Open one Studio window and close any prompts before controlling a print.")
     main = windows[0]

@@ -31,7 +31,7 @@ def job_name(code: str, project: str) -> str:
 
 def matches(job: str, reported) -> bool:
     # Ignore the known file suffix only. A code inside a different title is insufficient.
-    return reported in (job, job + ".gcode.3mf", job + ".3mf")
+    return reported in (job, job + ".gcode", job + ".gcode.3mf", job + ".3mf")
 
 
 def signature(check: dict, loaded: list[dict]) -> str:

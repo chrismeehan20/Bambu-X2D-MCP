@@ -1,5 +1,20 @@
 # Bambu X2D MCP changes
 
+## 0.3.1
+
+- Serialize camera access across local clients, retain the initial video packets and close camera sessions cleanly. Reconnect once when a stream stalls. Discard corrupt and late frames.
+- Verify preset installations against the installed BBL manifest, including when Studio flags the same document as modified. A downloaded package alone cannot confirm installation.
+- If a background Studio instance stops answering before a job action, activate the verified job window once and read it afresh. Health checks and preset inspection stay in the background.
+- Restore the previous app after automated Studio interactions when Studio still has focus and no intervening app switch is detected. Background checks and explicit document opening keep their existing behavior.
+- Review the visible BBL preset version and release notes from chat with `studio_preset_update`. Answer only the verified prompt after an explicit Install or Cancel choice. Leave application installers, firmware and follow-up questions alone.
+- Request a visual plate check from the assistant during print review. If the camera image is dark, turn on the chamber light and take another frame. Ask for a separate bed check only if the view is inconclusive. Always wait for approval of the exact job in chat.
+- Use the lamp nodes reported by the paired printer. A single-strip X2D no longer receives a request for a nonexistent second strip.
+- Prefer visible Studio documents without blocking dialogs. Bound health probes and Accessibility reads, and distinguish an unresponsive app from a permission denial.
+- Report the effective project filament and nozzle reach of individual solids, including text inlays in multipart models.
+- Give Studio a single-plate Preview copy with the original toolpath and no editable geometry. Check both the original slice and the review copy before sending.
+- Verify the exact macOS process, document, dialog, filament swatches and tray labels. Account for display colour profiles, option outlines and dropdown arrows. Recheck the full dialog after restoring focus. Use guarded session mouse events for custom Studio controls that ignore process-directed mouse input.
+- Resume recent identical unoffered documents after Studio prompts. Check the approval deadline just before clicking. Report an unconfirmed Studio send separately from a blocked click. Recognize Studio's exact job name with its .gcode suffix and select a matching Device window when other projects are open.
+
 ## 0.3.0
 
 First standalone release of [Bambu X2D MCP](https://github.com/chrismeehan20/Bambu-X2D-MCP), based on x2d.9. The Python distribution and console entry point are now `bambu-x2d-mcp`. The existing `bambu_mcp` imports, `run_server.py`, client registration and chat approval defaults remain compatible.

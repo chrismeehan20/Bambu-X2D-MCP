@@ -38,6 +38,8 @@ def test_stdio_discovery_errors_images_and_concurrent_clients(api, tmp_path):
                 assert tools[name].annotations.read_only_hint is True
             assert tools["watch_print"].annotations.open_world_hint is True
             assert tools["watch_print"].annotations.read_only_hint is False
+            assert tools["studio_preset_update"].annotations.open_world_hint is True
+            assert {"confirm", "action", "process_id"} <= set(tools["studio_preset_update"].input_schema["properties"])
             assert tools["undo"].annotations.destructive_hint is True
             result = await session.call_tool("watch_print", {"action": "status"})
             assert not result.is_error and result.structured_content["running"] is False
@@ -48,7 +50,7 @@ def test_stdio_discovery_errors_images_and_concurrent_clients(api, tmp_path):
                 tools["start_print"].input_schema["properties"])
             assert "include_ftps" in tools["health_check"].input_schema["properties"]
             assert tools["printer_camera"].annotations.open_world_hint is True
-            for name, values in (("start_print", {"project": "Sample"}), ("control_print", {"action": "stop"}),
+            for name, values in (("studio_preset_update", {}), ("start_print", {"project": "Sample"}), ("control_print", {"action": "stop"}),
                                  ("adjust_printer", {"light": "on"}), ("change_filament", {"nozzle": "main", "slot": "A1"})):
                 assert tools[name].annotations.read_only_hint is False and tools[name].annotations.destructive_hint is True
                 off = await session.call_tool(name, values)

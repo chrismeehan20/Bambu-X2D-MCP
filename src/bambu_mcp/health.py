@@ -145,27 +145,7 @@ def run(config: Path, cache: Path, include_camera: bool = False, include_gui: bo
         checks.append(_c("x2d_presets", FAIL, str(e), "Open Bambu Studio and check that the X2D presets are installed.",
                          "profiles.py find_system_dir() / resolve()"))
 
-    if not include_gui:
-        checks.append(_c("studio_window", SKIP, "Opening files in Studio is turned off (allow_gui)."))
-    else:
-        try:
-            running = slicer.studio_gui_instances()
-            if not running:
-                checks.append(_c("studio_window", SKIP, "Open Studio to check the running window."))
-            else:
-                g = slicer.gui_check(running[0][0])
-                if not g.get("automation_allowed"):
-                    checks.append(_c("studio_window", WARN, "This app isn't allowed to control Studio's open window, so files "
-                                     "open in a second one. That works too.",
-                                     "To use the open window, turn this app on under System Settings > Privacy & Security > "
-                                     "Accessibility."))
-                elif not g.get("open_project_item"):
-                    checks.append(_c("studio_window", WARN, "Studio's Open Project menu item could not be confirmed.",
-                                     "Files open in a second Studio window instead."))
-                else:
-                    checks.append(_c("studio_window", OK, "Automation allowed and Open Project menu found."))
-        except Exception as e:
-            checks.append(_c("studio_window", WARN, f"Could not inspect Studio ({type(e).__name__})."))
+    checks.append(_studio_window(include_gui))
 
     # Pairing is local-only. An unpaired server remains useful for preparing and slicing projects.
     report = None
@@ -208,12 +188,54 @@ def run(config: Path, cache: Path, include_camera: bool = False, include_gui: bo
             checks.append(_c("printer_camera", OK, "Camera picture received and discarded."))
         except (connection.ConfigurationError, prn.CameraOff, prn.IdentityError, prn.AuthenticationError) as e:
             checks.append(_c("printer_camera", FAIL, str(e)))
+        except prn.NoCameraFrame:
+            checks.append(_c("printer_camera", FAIL, "No usable live frame arrived within the camera check budget.",
+                             "Close other camera viewers, check LAN Only Liveview and try a fresh picture. "
+                             "If the camera stays unavailable, check the bed another way."))
         except Exception as e:
             checks.append(_c("printer_camera", FAIL, f"Camera check failed ({type(e).__name__}).",
                              "Check LAN Only Liveview and close other viewers before retrying."))
     else:
         checks.append(_c("printer_camera", SKIP, "Camera check was not requested."))
     return _finish(checks, versions, cache)
+
+
+def _studio_window(include_gui: bool) -> dict:
+    key = "studio_window"
+    if not include_gui:
+        return _c(key, SKIP, "Studio window checks are disabled for this request or by allow_gui.")
+    try:
+        from .mac_desk import MacDesk
+        deadline = time.monotonic() + 8
+        running = slicer.studio_gui_instances()
+        if not running:
+            return _c(key, SKIP, "Open Studio to check the running window.")
+        pids = MacDesk().health_pids(pid for pid, _ in running)
+        if not pids:
+            return _c(key, WARN, "No visible Studio document without a blocking dialog could be verified.",
+                      "Show the Studio window and check for an open prompt.")
+        # A stale background project must not mask an accessible document.
+        # Cap both the number of probes and their combined elapsed time.
+        for pid in pids[:3]:
+            g = slicer.gui_check(pid, deadline=deadline)
+            if g.get("automation_allowed") is False:
+                return _c(key, WARN, "macOS denied access to Studio’s open window.",
+                          "Check Accessibility and Automation for the host app in System Settings > Privacy & Security.")
+            if g.get("open_project_item"):
+                if g.get("via_accessibility"):
+                    detail = ("System Events did not respond. Automation remains unverified." if g.get("timed_out")
+                              else "System Events reported no windows.")
+                    return _c(key, OK, f"Accessibility found the Open Project menu. {detail}")
+                return _c(key, OK, "Automation allowed and Open Project menu found.")
+            if time.monotonic() >= deadline:
+                break
+    except Exception as exc:
+        return _c(key, WARN, f"Could not inspect Studio ({type(exc).__name__}).")
+    if g.get("automation_allowed") is not True:
+        detail = "Studio did not respond in time." if g.get("timed_out") else "Studio’s window could not be inspected."
+        return _c(key, WARN, detail, "Bring the intended Studio window to the front, check for a prompt and retry the health check.")
+    return _c(key, WARN, "Studio’s Open Project menu item could not be confirmed.",
+              "Check the File menu. Files may open in a second Studio window.")
 
 
 def _ftps(config: Path, cfg: dict, report: dict | None) -> dict:

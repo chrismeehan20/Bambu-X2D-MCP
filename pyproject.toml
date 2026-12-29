@@ -1,6 +1,6 @@
 [project]
 name = "bambu-x2d-mcp"
-version = "0.3.0"
+version = "0.3.1"
 description = "MCP server for preparing Bambu Lab X2D prints, reading the printer's status and controlling it from Claude Code or Codex"
 license = "MIT"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]

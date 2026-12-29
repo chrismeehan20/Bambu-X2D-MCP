@@ -153,10 +153,11 @@ def speed(device, level: str) -> dict:
     return send(device, "print", {"command": "print_speed", "param": str(SPEEDS[level])})
 
 
-def light(device, on: bool) -> dict:
-    """Both light strips. Printers take this from any app, whatever their mode."""
+def light(device, on: bool, *, second: bool = False) -> dict:
+    """Switch the chamber light and only address a second strip if the printer reported one."""
     answers = []
-    for node in ("chamber_light", "chamber_light2"):
+    nodes = ("chamber_light", "chamber_light2") if second else ("chamber_light",)
+    for node in nodes:
         try:
             answers.append(send(device, "system", {"command": "ledctrl", "led_node": node, "led_mode": "on" if on else "off",
                                                    "led_on_time": 500, "led_off_time": 500, "loop_times": 1, "interval_time": 1000}))

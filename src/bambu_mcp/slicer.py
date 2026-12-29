@@ -375,7 +375,7 @@ def thumbnail(sliced: Path, plate: int) -> bytes:
 
 def studio_gui_instances() -> list[tuple[int, str | None]]:
     """Open Bambu Studio windows (not our headless slicing runs): (pid, file it was started with or None)."""
-    out = subprocess.run(["ps", "-axww", "-o", "pid=,command="], capture_output=True, text=True).stdout
+    out = subprocess.run(["ps", "-axww", "-o", "pid=,command="], capture_output=True, text=True, timeout=2).stdout
     found: list[tuple[int, str | None]] = []
     for line in out.splitlines():
         pid, _, cmd = line.strip().partition(" ")
@@ -395,7 +395,44 @@ def studio_is_running() -> bool:
 # ---------------------------------------------------------------- open in the running Studio
 # The title must change to the full revision name. Leave the user's own dialogs and questions alone.
 # Address the path field and Open button via accessibility. Stop on a focus or dialog change.
-_LOAD_SCRIPT = r'''
+OPEN_PROJECT_TITLES = ("Open Project...", "Open Project…", "Open Project")
+_OPEN_RULES = r'''
+-- wxWidgets and macOS can expose different ellipses through Accessibility.
+-- Match a single complete title, never a prefix or a menu position.
+on openProjectName(menuNames)
+  set foundTitle to missing value
+  considering case, punctuation and white space
+    repeat with candidate in menuNames
+      set candidateTitle to contents of candidate
+      if candidateTitle is in {%s} then
+        if foundTitle is not missing value then return missing value
+        set foundTitle to candidateTitle
+      end if
+    end repeat
+  end considering
+  return foundTitle
+end openProjectName
+
+on isDialogRole(sr)
+  return sr is in {"AXDialog", "AXSystemDialog"}
+end isDialogRole
+''' % ", ".join(json.dumps(title, ensure_ascii=False) for title in OPEN_PROJECT_TITLES)
+
+_OPEN_MENU = _OPEN_RULES + r'''
+on openItem(p)
+  tell application "System Events"
+    set fileMenu to a reference to menu 1 of menu bar item "File" of menu bar 1 of p
+    set menuNames to name of every menu item of fileMenu
+    set wantedTitle to my openProjectName(menuNames)
+    if wantedTitle is missing value then error "Could not identify a unique Open Project menu item"
+    set openCommand to a reference to menu item wantedTitle of fileMenu
+    if (name of openCommand) is not wantedTitle then error "The File menu changed"
+    return openCommand
+  end tell
+end openItem
+'''
+
+_LOAD_SCRIPT = _OPEN_MENU + r'''
 -- "" = clear | "open_panel" = our file chooser | "modal:<title>" = a prompt that holds the app
 -- A dialog the user can leave open (not AXMain) is NOT treated as blocking; the File menu decides that.
 on dialogState(p)
@@ -409,7 +446,7 @@ on dialogState(p)
       try
         set sr to subrole of w
       end try
-      set isDlg to (sr is "AXDialog" or sr is "AXSystemDialog")
+      set isDlg to my isDialogRole(sr)
       -- our own chooser, checked BEFORE its sheets: its "Go to the folder" sheet is not a user prompt
       if isDlg and nm is "Open" then return "open_panel"
       try
@@ -447,7 +484,7 @@ on mainTitle(p)
       try
         set sr to subrole of w
       end try
-      if sr is not "AXDialog" and sr is not "AXSystemDialog" then
+      if not (my isDialogRole(sr)) then
         try
           set sz to size of w
           set a to (item 1 of sz) * (item 2 of sz)
@@ -473,6 +510,20 @@ on isLoaded(t, want)
   return (t is want) or (t starts with (want & " - ")) or (t starts with (want & ".3mf"))
 end isLoaded
 
+-- Use the same dialog roles for inspection, path entry and cleanup.
+on openChooser(p)
+  tell application "System Events"
+    set foundChooser to missing value
+    repeat with w in (windows of p whose name is "Open")
+      if my isDialogRole(subrole of w) then
+        if foundChooser is not missing value then return missing value
+        set foundChooser to contents of w
+      end if
+    end repeat
+    return foundChooser
+  end tell
+end openChooser
+
 -- Closes the file chooser this script opened, so a failed attempt never leaves Studio looking frozen.
 -- Only ever called after this script opened it, and only touches a dialog named "Open".
 on closeOurChooser(p)
@@ -480,7 +531,8 @@ on closeOurChooser(p)
     repeat 3 times
       if (my dialogState(p)) is not "open_panel" then return
       try
-        set c to first window of p whose subrole is "AXDialog" and name is "Open"
+        set c to my openChooser(p)
+        if c is missing value then return
         if (count of sheets of c) > 0 then
           if frontmost of p then key code 53
         else
@@ -492,18 +544,14 @@ on closeOurChooser(p)
   end tell
 end closeOurChooser
 
-on openItem(p)
-  tell application "System Events"
-    return menu item "Open Project..." of menu 1 of menu bar item "File" of menu bar 1 of p
-  end tell
-end openItem
-
 on run argv
   set thePid to (item 1 of argv) as integer
   set outcome to my loadProject(thePid, item 2 of argv, item 3 of argv)
   if outcome starts with "chooser " then
     tell application "System Events"
-      set p to first process whose unix id is thePid
+      set processId to id of first process whose unix id is thePid
+      set p to a reference to application process id processId
+      if (unix id of p) is not thePid then error "Studio process changed"
       my closeOurChooser(p)
     end tell
     return text 9 thru -1 of outcome
@@ -514,12 +562,15 @@ end run
 -- Results that start with "chooser " mean: our own file chooser may still be open.
 on loadProject(thePid, filePath, wantTitle)
   tell application "System Events"
-    set p to first process whose unix id is thePid
+    set processId to id of first process whose unix id is thePid
+    set p to a reference to application process id processId
+    if (unix id of p) is not thePid then error "Studio process changed"
     set oldTitle to my mainTitle(p)
     set dlg to my dialogState(p)
     -- "blocked" means nothing was touched. The caller then opens the file in a window of its own instead.
     if dlg starts with "modal:" then return "blocked:Studio is asking about " & (text 7 thru -1 of dlg)
     if dlg is "open_panel" then return "blocked:An Open dialog is already in use"
+    if oldTitle is "" then return "blocked:Could not verify the current Studio project"
     if oldTitle starts with "* " then return "blocked:The project open in Studio has unsaved changes"
 
     -- Bring Studio forward and WAIT for it: every keystroke below goes to the system-frontmost app.
@@ -555,7 +606,8 @@ on loadProject(thePid, filePath, wantTitle)
     if not (frontmost of p) then return "chooser error: Bambu Studio lost focus before the path could be entered"
 
     -- The path field must belong to a freshly opened chooser in this process.
-    set chooser to first window of p whose subrole is "AXDialog" and name is "Open"
+    set chooser to my openChooser(p)
+    if chooser is missing value then return "chooser blocked:Could not identify a unique Open dialog"
     set sheetUp to false
     repeat 2 times
       if (my dialogState(p)) is not "open_panel" then return "chooser blocked:The Open dialog changed"
@@ -617,16 +669,20 @@ end loadProject
 '''
 
 
-_GUI_CHECK_SCRIPT = r'''
+_GUI_CHECK_SCRIPT = _OPEN_MENU + r'''
 on run argv
   set thePid to (item 1 of argv) as integer
   tell application "System Events"
-    set p to first process whose unix id is thePid
+    set processId to id of first process whose unix id is thePid
+    set p to a reference to application process id processId
+    if (unix id of p) is not thePid then error "Studio process changed"
     set n to count of windows of p
     set hasItem to "no"
     try
-      menu item "Open Project..." of menu 1 of menu bar item "File" of menu bar 1 of p
-      set hasItem to "yes"
+      set itemToOpen to my openItem(p)
+      if enabled of itemToOpen then set hasItem to "yes"
+    on error errm number errnum
+      if errnum is in {-1743, -25211, -1712, -25204} then error errm number errnum
     end try
     return "ok:" & hasItem & ":" & n
   end tell
@@ -634,20 +690,44 @@ end run
 '''
 
 
-def gui_check(pid: int) -> dict:
-    """Whether macOS lets us automate Studio, and whether its File menu still has "Open Project...".
-    Reads only; clicks nothing."""
+def gui_check(pid: int, *, deadline: float | None = None) -> dict:
+    """Inspect a single Studio window. Native menu visibility does not grant Automation permission."""
+    end = time.monotonic() + 4 if deadline is None else deadline
+    remaining = end - time.monotonic()
+    if remaining <= 0:
+        return {"automation_allowed": None, "open_project_item": None, "timed_out": True}
+    result = _probe_gui(pid, timeout=min(2.0, remaining))
+    if result["automation_allowed"] is False or not (result.get("timed_out") or result.get("windows") == 0):
+        return result
+    # System Events can be slow or see no windows in a background instance.
+    # An independent read has its own small share of the same overall budget.
+    if time.monotonic() < end:
+        try:
+            from .mac_desk import MacDesk
+            count, found = MacDesk().open_project_menu(pid, deadline=min(end, time.monotonic() + 2))
+            if count:
+                result.update(windows=count, open_project_item=found, via_accessibility=True)
+        except (ImportError, RuntimeError, OSError, AttributeError, TypeError, ValueError):
+            pass
+    return result
+
+
+def _probe_gui(pid: int, *, timeout: float) -> dict:
     try:
         r = subprocess.run(["osascript", "-", str(pid)], input=_GUI_CHECK_SCRIPT,
-                           capture_output=True, text=True, timeout=15)
+                           capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
-        return {"automation_allowed": None, "open_project_item": None, "error": "timed out (Studio busy?)"}
+        return {"automation_allowed": None, "open_project_item": None, "timed_out": True}
     if r.returncode != 0:
         err = r.stderr.strip()[-200:]
-        blocked = any(k in err for k in ("-25211", "assistive", "-1719", "-1743"))
-        return {"automation_allowed": False if blocked else None, "open_project_item": None, "error": err}
-    _, has, n = r.stdout.strip().split(":")
-    return {"automation_allowed": True, "open_project_item": has == "yes", "windows": int(n)}
+        blocked = any(k in err for k in ("-25211", "assistive", "-1743"))
+        return {"automation_allowed": False if blocked else None, "open_project_item": None,
+                "timed_out": not blocked and ("-1712" in err or "-25204" in err)}
+    match = re.fullmatch(r"ok:(yes|no):([0-9]+)", r.stdout.strip())
+    if not match:
+        return {"automation_allowed": None, "open_project_item": None}
+    count = int(match[2])
+    return {"automation_allowed": True, "open_project_item": count > 0 and match[1] == "yes", "windows": count}
 
 
 def _expected_title(path: Path) -> str:

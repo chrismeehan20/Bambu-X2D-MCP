@@ -25,6 +25,11 @@ The tests set temporary paths before package imports. They use disposable models
 | `test_x2d7.py` | Who may control the printer, the two steps before a print, changes in between, refusals and missing answers, limits, uploads, Studio's Send window and buttons |
 | `test_chat_approval.py` | Chat-only starts in both modes, optional local prompts, config migration, exact import review, expiry and lost permissions |
 | `test_control_safety.py` | Approval and expiry, mode changes, cross-client starts, lost replies, simulated MQTT and USB transfers, real CLI slice through a simulated print |
+| `test_camera_access.py`, `test_camera_stream.py` | Cross-process camera access, stream deadlines, decoder errors, permission changes and local relay shutdown |
+| `test_focus_return.py`, `test_preset_dialog.py`, `test_studio_update.py`, `test_preset_choice.py` | App focus restoration, BBL identity, single-use update choices and cancellation |
+| `test_bed_review.py`, `test_multipart_summary.py` | Camera exposure and lamp retry, per-part filament assignments, nozzle reach |
+| `test_studio_slice.py`, `test_review_resume.py` | Sliced-only Studio preview, checksum and plate verification, interrupted reviews |
+| `test_studio_buttons.py`, `test_studio_cards.py`, `test_studio_focus.py`, `test_studio_open.py` | Synthetic colour and tray readings, option recognition, guarded mouse events and process selection |
 | `test_ui_safety.py` | Studio identity, focus, labels, spool order, ambiguous actions, dialog and desktop behavior with stand-ins |
 | `test_connection_safety.py` | Pairing, authorization, telemetry, setup and health checks |
 | `test_slice_safety.py` | Archive limits, revision checks, events, temperature parsing, checksums and bounded previews |

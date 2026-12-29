@@ -2,6 +2,7 @@
 
 No printer and no Studio window is involved. The printer's side of the connection is a small stand-in, and so is the desk."""
 import ftplib
+import io
 import json
 import zipfile
 from types import SimpleNamespace
@@ -137,6 +138,11 @@ def printer(api, checked, monkeypatch):
         names = z.namelist()
     if "Metadata/plate_1.json" not in names:
         monkeypatch.setattr(control, "plate_type", lambda *_: "textured_plate")
+        # This synthetic two-member fixture has no model, plate configuration or checksum.
+        # Exercise the two distinct file hashes without invoking the real Studio package conversion.
+        def mock_preview(source, target):
+            target.write_bytes(source.read_bytes() + b"mock preview")
+        monkeypatch.setattr(api.studio_slice, "write_preview", mock_preview)
     api.CONFIG.write_text(json.dumps({**json.loads(api.CONFIG.read_text()), "allow_control": True,
                                      "printer": {"paired_serial": DEVICE.serial, "mqtt_sha256": DEVICE.mqtt_sha256}}))
     for nozzle in status["nozzles"].values():
@@ -149,7 +155,9 @@ def printer(api, checked, monkeypatch):
     monkeypatch.setattr(control.time, "sleep", lambda _: None)
     monkeypatch.setattr(control, "wait_for", lambda read, done, *_: next(((True, s) for _ in range(3) if done(s := read())), (False, read())))
     monkeypatch.setattr(api, "_printer_conn", lambda *_: DEVICE)
-    monkeypatch.setattr(api.connection, "camera", lambda *_: b"\xff\xd8picture")
+    frame = io.BytesIO()
+    Image.new("RGB", (640, 360), (150, 150, 150)).save(frame, format="JPEG")
+    monkeypatch.setattr(api.connection, "camera", lambda *_: frame.getvalue())
     monkeypatch.setattr(api, "_desk", lambda: (_ for _ in ()).throw(control.ControlError("Studio can't be used here.")))
     api._pending.clear()
     return fake
@@ -164,7 +172,7 @@ def offer(api):
 # ------------------------------------------------------------------ starting
 def test_a_print_starts_only_with_the_second_call(api, printer):
     out = offer(api)
-    assert len(out) == 2 and out[0].data == b"\xff\xd8picture"
+    assert len(out) == 2 and out[0].data == api.connection.camera(api.CONFIG)
     assert not printer.sent and not printer.files
     code = out[-1]["confirm"]
     done = api.start_print("Sample", confirm=code.lower())
@@ -481,7 +489,7 @@ class Desk:
         if name == "escape":
             self.open.remove(SEND)
 
-    def click(self, window, x, y):
+    def click(self, window, x, y, *, deadline=None):
         self.log.append(("click", window.title, round(x), round(y)))
         self.open += self.after_click
 
@@ -575,8 +583,8 @@ def test_a_print_through_studio(api, printer, quick, monkeypatch):
     assert not any(isinstance(x, tuple) for x in desk.log)
     click = desk.click
 
-    def started(*a):
-        click(*a)
+    def started(*a, **kwargs):
+        click(*a, **kwargs)
         printer.status.update(state="PREPARE", job=opened[0])
 
     desk.click = started
