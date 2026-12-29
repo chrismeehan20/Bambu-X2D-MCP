@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from bambu_mcp import control, mac_desk, studio_ui as ui
+from bambu_mcp import control, mac_desk, mac_permissions, studio_ui as ui
 from test_x2d7 import Desk, MAIN, SEND, WANT, quick
 
 SERIAL = "20P0123456ABC"
@@ -262,7 +262,8 @@ def test_native_verifies_bundle_path_and_pid_before_any_ax_access(bundle, pid, e
         desk.windows()
 
 
-def test_permission_check_never_prompts_during_health_check():
+def test_permission_check_never_prompts_during_health_check(monkeypatch):
+    monkeypatch.setattr(mac_permissions, "permission_holder", lambda: None)
     desk, prompts = native_stub(), []
     desk.ax = SimpleNamespace(AXIsProcessTrusted=lambda: False)
     desk.quartz = SimpleNamespace(CGPreflightScreenCaptureAccess=lambda: False,
@@ -276,20 +277,17 @@ def test_permission_check_never_prompts_during_health_check():
 @pytest.mark.parametrize("holder, says, never", [
     ("/Applications/Claude.app/Contents/MacOS/Claude", "Turn on Claude under", "own Python"),
     ("/Users/me/uv/python/bin/python3.13", "click + and add /Users/me/uv/python/bin/python3.13", "Turn on this app"),
+    ("/usr/local/bin/claude", "Turn on claude under", "Python"),
+    (None, "Could not identify", "Turn on"),
 ])
 def test_missing_permission_names_the_program_that_macos_checks(monkeypatch, holder, says, never):
-    monkeypatch.setattr(mac_desk, "permission_holder", lambda: holder)
+    monkeypatch.setattr(mac_permissions, "permission_holder", lambda: holder)
     desk = native_stub()
     desk.ax = SimpleNamespace(AXIsProcessTrusted=lambda: True)
     desk.quartz = SimpleNamespace(CGPreflightScreenCaptureAccess=lambda: False)
     [advice] = desk.missing()
     assert says in advice and "Screen & System Audio Recording" in advice
     assert never not in advice
-
-
-def test_permission_holder_falls_back_to_this_python(monkeypatch):
-    monkeypatch.setattr(mac_desk.ctypes, "CDLL", lambda _: SimpleNamespace())
-    assert mac_desk.permission_holder() == mac_desk.os.path.realpath(mac_desk.sys.executable)
 
 
 def test_confirmation_bound_to_the_original_window_even_in_the_same_process(quick):

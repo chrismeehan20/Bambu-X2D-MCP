@@ -247,10 +247,14 @@ def test_setup_preserves_other_copy_and_simultaneous_changes(tmp_path, monkeypat
 
 def test_cli_checks_removal_and_scopes_user_registration(monkeypatch):
     operations = []
+    entries = {setup_cli.NAME: {"command": "old"}}
+    monkeypatch.setattr(setup_cli, "_cli_entry", lambda tool, name: entries.get(name))
 
     def run(command, **kw):
         action = command[2]
         operations.append(command)
+        if action == "add":
+            entries[command[command.index("--") - 1]] = {"command": setup_cli.COMMAND[0], "args": setup_cli.COMMAND[1:]}
         if action == "remove":
             assert command[-2:] == ["--scope", "user"]
         failed = action == "remove" and command[3] == setup_cli.NAME or action == "get" and command[3].endswith("-new")
@@ -264,6 +268,8 @@ def test_cli_checks_removal_and_scopes_user_registration(monkeypatch):
 
 
 def test_cli_spare_not_removed_without_confirmation(monkeypatch):
+    monkeypatch.setattr(setup_cli, "_cli_entry", lambda tool, name: {"command": "other server"})
+
     def run(cmd, **kw):
         assert cmd[2] == "get"
         return SimpleNamespace(returncode=0, stdout="other server", stderr="")

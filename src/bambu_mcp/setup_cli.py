@@ -22,6 +22,7 @@ NAME = "bambu-x2d"
 HOME = Path(__file__).resolve().parents[2]
 COMMAND = [str(HOME / ".venv/bin/python"), str(HOME / "run_server.py")]
 CLAUDE_CONFIG = Path.home() / "Library/Application Support/Claude/claude_desktop_config.json"
+CLAUDE_CODE_CONFIG = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home()) / ".claude.json"
 CODEX_CONFIG = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "config.toml"
 CODEX_WAIT = 900
 EXIT = {"ok": 0, "warn": 2, "fail": 1}
@@ -91,33 +92,79 @@ def _claude_settings(path: Path) -> dict | None:
     return data if isinstance(data, dict) and isinstance(data.get("mcpServers", {}), dict) else None
 
 
-def add_to_claude_app(path: Path) -> bool:
-    """False only if it was wanted and didn't work."""
-    entry = {"command": COMMAND[0], "args": COMMAND[1:]}
+def _matches(entry: object, command: list[str]) -> bool:
+    return isinstance(entry, dict) and entry.get("command") == command[0] and entry.get("args", []) == command[1:]
+
+
+def add_to_claude_app(path: Path, offer_launcher: bool = False) -> bool:
+    """Only Claude Desktop uses the named launcher. Keep each client's command independent."""
     data = _claude_settings(path)
-    existing = (data or {}).get("mcpServers", {}).get(NAME)
-    if isinstance(existing, dict) and all(existing.get(k) == v for k, v in entry.items()):
-        print("Claude app: already added.")
-        return True
-    if data is not None:
-        if not _ask("Replace the Claude app's existing bambu-x2d command?" if existing is not None
-                    else "Add it to the Claude app?", existing is None):
-            return True
-        data = _claude_settings(path)  # read again: the app may have changed it while the question was open
     if data is None:
         print(f"{path} isn't valid, so it was left alone. README.md shows how to add the connector by hand.")
         return False
-    if data.get("mcpServers", {}).get(NAME) != existing:
+    existing = data.get("mcpServers", {}).get(NAME)
+    if existing is None and not _ask("Add it to Claude Desktop?", True):
+        print("Skipped Claude Desktop.")
+        return True
+    if existing is not None and (not isinstance(existing, dict) or "command" not in existing):
+        print("Unrecognized Claude Desktop entry. It was left unchanged.")
+        return False
+    command, label = COMMAND, "Python"
+    if offer_launcher and _ask(f'Use "{mac_app.NAME}" for Claude Desktop so macOS can list it by name? '
+                               "Switching launchers requires new permissions.", True):
+        try:
+            command, label = mac_app.command(mac_app.build(HOME)), mac_app.NAME
+            print("Verified launcher executable:", command[0])
+        except mac_app.BuildError as exc:
+            print(f"Could not prepare the Claude Desktop launcher. {exc}")
+            if existing is not None:
+                print("The existing Claude Desktop registration was left unchanged.")
+                return False
+            if not _ask("Register Python with Claude Desktop instead?", True):
+                print("Skipped Claude Desktop.")
+                return False
+    if _matches(existing, command):
+        print(f"Claude Desktop already added using {label}.")
+        return True
+    if existing is not None and not _ask(f"Replace Claude Desktop's existing {NAME} command with {label}?", False):
+        print("Skipped replacement. Claude Desktop will keep its existing command.")
+        return True
+    data = _claude_settings(path)  # re-read after all questions and the build
+    if data is None or data.get("mcpServers", {}).get(NAME) != existing:
         print("Claude's connector changed while the question was open. No settings were changed.")
         return False
     if path.exists():
         backup = _backup(path)
         print("Backup of the old settings:", backup.name)
-    settings = existing if isinstance(existing, dict) and "command" in existing else {}
-    data.setdefault("mcpServers", {})[NAME] = {**settings, **entry}
+    data.setdefault("mcpServers", {})[NAME] = {**(existing or {}), "command": command[0], "args": command[1:]}
     _write_json(path, data)
-    print("Added. Quit Claude completely (Cmd+Q) and open it again.")
+    print(f"Registered {label} with Claude Desktop. Quit Claude completely (Cmd+Q) and open it again.")
     return True
+
+
+def _cli_entry(tool: str, name: str) -> dict | None:
+    """CLI output can omit tools and settings. None means absent. An empty dict blocks unknown entries."""
+    path = CODEX_CONFIG if tool == "codex" else CLAUDE_CODE_CONFIG
+    if path.is_symlink() or path.exists() and not path.is_file():
+        return {}
+    try:
+        text = path.read_text()
+        entry = (tomllib.loads(text)["mcp_servers"] if tool == "codex" else json.loads(text)["mcpServers"])[name]
+    except (FileNotFoundError, KeyError):
+        return None
+    except (OSError, ValueError, TypeError):
+        return {}
+    return entry if isinstance(entry, dict) else {}
+
+
+def _plain_stdio(entry: dict | None) -> bool:
+    """Only a plain command can be recreated by a bare 'mcp add'."""
+    if not entry or not isinstance(entry.get("command"), str) or entry.get("type", "stdio") != "stdio":
+        return False
+    args = entry.get("args", [])
+    return (entry.get("env", {}) == {} and not entry.keys() - {"type", "command", "args", "env"}
+            and (args == [] or isinstance(args, list) and len(args) == 1 and isinstance(args[0], str)
+                 and Path(args[0]).name == "run_server.py"))
 
 
 def add_to_cli(tool: str, label: str, options: list[str]) -> bool:
@@ -132,6 +179,8 @@ def add_to_cli(tool: str, label: str, options: list[str]) -> bool:
 
     def add(name: str) -> str:
         """Why it was refused, or nothing."""
+        if _cli_entry(tool, name) is not None:
+            return "registration changed during setup"
         done = call("add", *options, name, "--", *COMMAND)
         if done.returncode == 0:
             return ""
@@ -139,13 +188,16 @@ def add_to_cli(tool: str, label: str, options: list[str]) -> bool:
             return "already exists"
         return f"exit code {done.returncode}"
 
-    def remove(name: str) -> bool:
+    def remove(name: str, expected: dict | None) -> bool:
+        if not _plain_stdio(expected) or _cli_entry(tool, name) != expected:
+            return False
         scope = ["--scope", "user"] if tool == "claude" else []
         return call("remove", name, *scope).returncode == 0
 
     old = call("get", NAME)
-    replace = old.returncode == 0
-    if replace and all(part in (old.stdout or "") for part in COMMAND):
+    entry = _cli_entry(tool, NAME)
+    replace = old.returncode == 0 or entry is not None
+    if _matches(entry, COMMAND):
         print(f"{label}: already added.")
         return True
     if not _ask(f"{label} already has {NAME}. Point it at this copy?" if replace else f"Add it to {label}?", False):
@@ -153,22 +205,35 @@ def add_to_cli(tool: str, label: str, options: list[str]) -> bool:
     by_hand = "README.md shows the command to run by hand."
     spare = f"{NAME}-new"
     if replace:
+        if old.returncode or not _plain_stdio(entry):
+            print(f"{label} has custom settings or its registration couldn't be verified. No changes made. "
+                  f"In your {NAME} entry, keep the other fields and set command to {COMMAND[0]} "
+                  f"and args to {json.dumps(COMMAND[1:])}.")
+            return False
         stored = call("get", spare)
-        if stored.returncode == 0:
+        prior_spare = _cli_entry(tool, spare)
+        if stored.returncode == 0 or prior_spare is not None:
+            if stored.returncode or not _plain_stdio(prior_spare):
+                print(f"{label}: couldn't safely replace {spare}. Both registrations were left alone.")
+                return False
             if not stored.stdout.strip() or not _ask(f"{label} also has {spare}. Replace this temporary entry too?", False):
                 print(f"{label}: left both entries unchanged. {by_hand}")
                 return False
-            if not remove(spare):
+            if not remove(spare, prior_spare):
                 print(f"{label}: couldn't replace {spare}. The old connector was left alone.")
                 return False
         refused = add(spare)
         if refused:
             print(f"{label} refused: {refused}. The old entry is still there and unchanged. {by_hand}")
             return False
+        replacement = _cli_entry(tool, spare)
+        if not _matches(replacement, COMMAND) or not _plain_stdio(replacement):
+            print(f"{label}: couldn't verify {spare}. The original entry was left alone. Check the server list.")
+            return False
         current = call("get", NAME)
-        if current.returncode != 0 or current.stdout != old.stdout or not remove(NAME):
+        if current.returncode != 0 or current.stdout != old.stdout or not remove(NAME, entry):
             print(f"{label}: couldn't safely replace {NAME}. {by_hand}")
-            if not remove(spare):
+            if not remove(spare, replacement):
                 print(f"The temporary server {spare} may also still be registered.")
             return False
     refused = add(NAME)
@@ -178,7 +243,7 @@ def add_to_cli(tool: str, label: str, options: list[str]) -> bool:
     if refused:
         print(f"{label} refused: {refused}. {by_hand}")
         return False
-    if replace and not remove(spare):
+    if replace and not remove(spare, replacement):
         print(f"Added to {label}, but couldn't remove temporary server {spare}. Check the server list.")
         return False
     print(f"Added to {label}.")
@@ -195,8 +260,7 @@ def let_codex_wait(path: Path, *, require_current: bool = False) -> None:
         entry = before["mcp_servers"][NAME]
     except (OSError, ValueError, KeyError, TypeError):
         return
-    if not isinstance(entry, dict) or (require_current and (
-            entry.get("command") != COMMAND[0] or (entry.get("args") or []) != COMMAND[1:])):
+    if not isinstance(entry, dict) or (require_current and not _matches(entry, COMMAND)):
         return
     line, header = f"tool_timeout_sec = {CODEX_WAIT}", f"[mcp_servers.{NAME}]"
     if "tool_timeout_sec" in entry or not _ask("Codex stops waiting after 60 seconds, and slicing can take longer. Let it wait "
@@ -223,21 +287,6 @@ def let_codex_wait(path: Path, *, require_current: bool = False) -> None:
     print("Done. Backup of the old settings:", backup.name)
 
 
-def offer_named_app() -> None:
-    """Start the server through an app with its own name, if this Mac can make one. Otherwise keep starting Python."""
-    target = mac_app.command(HOME)
-    if not Path(target[0]).exists() and not _ask(
-            f"\nList this connector as \"{mac_app.NAME}\" in macOS privacy settings, instead of as Python? macOS asks for its "
-            "permissions again under that name.", True):
-        return
-    if mac_app.build(HOME) is None:
-        print("Couldn't make the named app, so macOS will list this connector as Python. For the app, install Apple's command line "
-              "tools with  xcode-select --install  and run setup.sh again.")
-        return
-    COMMAND[:] = target
-    print(f"Made {mac_app.NAME}.app in this folder.")
-
-
 def run(config: Path, health: Callable[[bool], dict]) -> int:
     person = connection.at_terminal()
     print("X2D connector", connection.version())
@@ -254,14 +303,12 @@ def run(config: Path, health: Callable[[bool], dict]) -> int:
         if connection.control_binding(cfg) and "allow_control" not in cfg:  # asked once
             print()
             connection.set_control(config, True, remember_no=True)
-    print("\nChecking everything...")
+    print("\nChecking this terminal session. Permissions can differ inside each client.")
     # Pairing has already tested the camera if authorized. A separate check needs --check --camera.
     code = report(health(False))
     if person:
-        if sys.platform == "darwin":
-            offer_named_app()
         print()
-        failed = [] if add_to_claude_app(CLAUDE_CONFIG) is not False else ["the Claude app"]
+        failed = [] if add_to_claude_app(CLAUDE_CONFIG, sys.platform == "darwin") is not False else ["Claude Desktop"]
         for tool, label, options in (("claude", "Claude Code", ["--transport", "stdio", "--scope", "user"]),
                                      ("codex", "Codex", [])):
             try:
@@ -273,6 +320,7 @@ def run(config: Path, health: Callable[[bool], dict]) -> int:
                 print(f"{label}: didn't answer ({type(e).__name__}). Check it with:  {tool} mcp list")
                 failed.append(label)
         print(f"\nInstalled in {HOME}. Keep the folder there. Run setup.sh again any time.")
+        print("Restart each registered client and run health_check from its chat to verify its own permissions.")
         if failed:
             print(f"FAIL     Could not finish setting up {' and '.join(failed)}. See above.")
             return EXIT["fail"]

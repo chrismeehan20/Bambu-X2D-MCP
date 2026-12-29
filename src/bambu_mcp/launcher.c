@@ -1,5 +1,5 @@
-/* Runs this connector's server as a child, so that macOS lists its permissions under this app's name instead of
-   "python3.12". It starts only the two paths compiled into it: nothing else can borrow those permissions through it. */
+/* Start the installed server as a child of the named Claude Desktop launcher.
+   The Python interpreter and script remain part of the user's local installation. */
 #include <errno.h>
 #include <signal.h>
 #include <spawn.h>
@@ -19,11 +19,12 @@ static void pass_on(int sig) {
 int main(int argc, char **argv) {
     static const int passed[] = {SIGTERM, SIGINT, SIGHUP, SIGQUIT};
     const size_t count = sizeof passed / sizeof *passed;
-    char *args[argc + 2];
+    char *args[argc + 3];
     args[0] = PYTHON;
-    args[1] = SCRIPT;
-    for (int i = 1; i < argc; i++) args[i + 1] = argv[i];
-    args[argc + 1] = NULL;
+    args[1] = "-I";  /* Ignore inherited Python startup settings and the user site. */
+    args[2] = SCRIPT;
+    for (int i = 1; i < argc; i++) args[i + 2] = argv[i];
+    args[argc + 2] = NULL;
 
     /* Hold these signals until there is a child to pass them to. */
     sigset_t held, before;

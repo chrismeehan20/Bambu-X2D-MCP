@@ -2,9 +2,9 @@
 
 ## Unreleased
 
-- Name the program that macOS actually checks when a permission is missing. Under Claude's desktop app that is this connector's Python, not Claude.
-- Offer to list the connector as "Bambu X2D Connector" in macOS privacy settings. `setup.sh` builds a small app in this folder that starts only this server. It needs Apple's command line tools. Without them the entry stays "python3.12". macOS asks for the permissions once more under the new name.
-- Tell assistants to stop and ask for a missing permission. Controlling the screen is a last resort that needs the user's yes.
+- Identify the program responsible for macOS permissions when possible. On an inconclusive lookup, ask the user to verify the program in the macOS prompt.
+- Offer a locally signed **Bambu X2D Connector** launcher for Claude Desktop. Keep verified builds in Application Support and retain existing registrations if a new build fails. Claude Code and Codex keep their Python commands and custom settings.
+- Pause only the action that requires a missing permission. Keep AI print starts inside the connector’s review and approval flow in both modes. General screen assistance requires consent and is limited to navigation and diagnosis.
 
 ## 0.3.1
 

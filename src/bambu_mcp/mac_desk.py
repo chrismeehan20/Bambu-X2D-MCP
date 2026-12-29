@@ -1,12 +1,9 @@
 """Read Studio windows through Accessibility and Vision. Restrict input to the verified Studio process and window."""
 from __future__ import annotations
 
-import ctypes
-import os
 import queue
 import re
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -16,7 +13,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from . import slicer, studio_focus
+from . import mac_permissions, slicer, studio_focus
 from .control import ControlError
 from .studio_ui import BeforeInput, PRESET_TITLE, Target, Window, Word, _document
 
@@ -62,39 +59,6 @@ def _option_words(candidate, line: Word, size) -> list[Word]:
     return parts
 
 
-def permission_holder() -> str:
-    """Path of the program whose privacy switches macOS checks for this process.
-
-    Claude's desktop app starts servers through a helper that makes each one responsible for itself, so the
-    switch beside Claude doesn't cover this process. Other clients usually pass on their own permissions.
-    Read-only. Falls back to this Python if macOS can't say.
-    """
-    own = os.path.realpath(sys.executable)
-    try:
-        system = ctypes.CDLL(None)
-        responsible = system.responsibility_get_pid_responsible_for_pid
-        responsible.argtypes, responsible.restype = [ctypes.c_int], ctypes.c_int
-        path_of = system.proc_pidpath
-        path_of.argtypes, path_of.restype = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32], ctypes.c_int
-        pid, found = responsible(os.getpid()), ctypes.create_string_buffer(4096)
-        if pid > 0 and path_of(pid, found, len(found)) > 0:
-            return os.fsdecode(found.value) or own
-    except (AttributeError, OSError):
-        pass
-    return own
-
-
-def _switch_on(pane: str) -> str:
-    """Say which entry to turn on. An app is listed by name. A bare program may have to be added by hand."""
-    holder = permission_holder()
-    where = f"System Settings > Privacy & Security > {pane}"
-    app = re.match(r"(.*?/([^/]+)\.app)(?:/|$)", holder)
-    if app:
-        return f"Turn on {app[2]} under {where}. If it isn't listed, click + and add {app[1]}."
-    return (f"Turn on {Path(holder).name} under {where}. That is this connector's own Python, not the app you chat in. If it "
-            f"isn't listed, click + and add {holder}.")
-
-
 class MacDesk:
     def __init__(self, serial: str = "", studio_name: str = ""):
         try:
@@ -119,13 +83,13 @@ class MacDesk:
         """Inspect permissions without prompting, unless explicitly asked during a control request."""
         out = []
         if not self.ax.AXIsProcessTrusted():
-            out.append(_switch_on("Accessibility"))
+            out.append(mac_permissions.advice("Accessibility", missing=True))
         allowed = getattr(self.quartz, "CGPreflightScreenCaptureAccess", None)
         if not allowed or not allowed():
             if request and allowed:
                 self.quartz.CGRequestScreenCaptureAccess()
-            out.append(_switch_on("Screen & System Audio Recording") + " Then quit and reopen the app you chat in. It's needed "
-                       "to read Studio's Send window before anything is pressed.")
+            out.append(mac_permissions.advice("Screen & System Audio Recording", missing=True) +
+                       " After changing this permission, quit and reopen the client so it can read Studio's Send window.")
         return out
 
     @staticmethod
@@ -416,7 +380,8 @@ class MacDesk:
             except subprocess.TimeoutExpired as exc:
                 raise ControlError("macOS timed out reading Studio's window.") from exc
             except (OSError, subprocess.CalledProcessError) as exc:
-                raise ControlError("macOS couldn't read Studio's window. Check Screen Recording permission.") from exc
+                raise ControlError("macOS couldn't read Studio's window. " +
+                                   mac_permissions.advice("Screen & System Audio Recording")) from exc
             if self._window_id(window) != wid:
                 raise ControlError("Studio's window changed during capture.")
             return picture

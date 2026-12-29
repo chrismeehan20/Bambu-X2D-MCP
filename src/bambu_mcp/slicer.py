@@ -20,7 +20,7 @@ import zipfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from . import toolpath
+from . import mac_permissions, toolpath
 from .debuglog import log as log_mod, setup as _log_setup
 
 _log_setup()
@@ -712,6 +712,14 @@ def gui_check(pid: int, *, deadline: float | None = None) -> dict:
     return result
 
 
+def _denied_permission(error: str) -> str | None:
+    if "-1743" in error:
+        return "Automation"
+    if "-25211" in error or "assistive" in error.lower():
+        return "Accessibility"
+    return None
+
+
 def _probe_gui(pid: int, *, timeout: float) -> dict:
     try:
         r = subprocess.run(["osascript", "-", str(pid)], input=_GUI_CHECK_SCRIPT,
@@ -720,9 +728,10 @@ def _probe_gui(pid: int, *, timeout: float) -> dict:
         return {"automation_allowed": None, "open_project_item": None, "timed_out": True}
     if r.returncode != 0:
         err = r.stderr.strip()[-200:]
-        blocked = any(k in err for k in ("-25211", "assistive", "-1743"))
-        return {"automation_allowed": False if blocked else None, "open_project_item": None,
-                "timed_out": not blocked and ("-1712" in err or "-25204" in err)}
+        denied = _denied_permission(err)
+        if denied:
+            return {"automation_allowed": False, "open_project_item": None, "timed_out": False, "permission": denied}
+        return {"automation_allowed": None, "open_project_item": None, "timed_out": "-1712" in err or "-25204" in err}
     match = re.fullmatch(r"ok:(yes|no):([0-9]+)", r.stdout.strip())
     if not match:
         return {"automation_allowed": None, "open_project_item": None}
@@ -764,9 +773,9 @@ def _load_in_running_studio(pid: int, path: Path) -> str:
                                         r.stderr.strip()[-400:])
     if r.returncode != 0:
         tail = (r.stderr.strip().splitlines() or ["osascript failed"])[-1]
-        if "-25211" in tail or "assistive" in tail or "-1719" in tail:
-            return ("error: macOS doesn't let this connector use the open window. To change that, allow it under System "
-                    "Settings > Privacy & Security > Accessibility")
+        denied = _denied_permission(tail)
+        if denied:
+            return "error: macOS denied access to the open window. " + mac_permissions.advice(denied)
         return "error: " + tail
     return r.stdout.strip()
 
@@ -829,7 +838,8 @@ def open_in_studio(path: Path) -> tuple[str, str]:
     front = _frontmost_pid()
     pid = front if front in pids else next((p for p, f in running if f == str(path)), running[0][0])
 
-    result = ("error: macOS is asking whether this connector may control Studio. Allow it to reuse the open window next time"
+    result = ("error: The window check timed out. Check whether macOS is asking about System Events. "
+              + mac_permissions.advice("Automation")
               if front is None else _load_in_running_studio(pid, path))
     status, _, detail = result.partition(":")
     detail = detail.strip()
