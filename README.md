@@ -33,7 +33,7 @@ You need macOS 14 or later and [Bambu Studio](https://bambulab.com/en/download/s
    bash setup.sh
    ```
 
-It installs what it needs inside this folder, finds your X2D on the network, checks everything, and offers to add the connector to the Claude app, Claude Code and Codex. It asks before each step. Your one job is to compare the serial number and address it shows with the printer's own screen. Then quit and reopen the app.
+Setup installs the Python dependencies in this folder and offers to pair your X2D. Compare the serial number and address with the printer's own screen. You can then register the connector with Claude Desktop, Claude Code and Codex individually. Restart each client you registered and run `health_check` from its chat. The check during setup reports the terminal's access, which can differ from a client's.
 
 If the printer isn't found, setup asks for its serial number and address. It uses the access code Bambu Studio already saved, or asks for it in Terminal, where it stays hidden. **Never paste the access code into a chat.**
 
@@ -41,9 +41,17 @@ The printer has to be on the same network as your Mac. Guest Wi-Fi is usually a 
 
 Setup also asks whether Claude and Codex may control the printer. No is the default, and you can change it later. See [Control the printer from the chat](#control-the-printer-from-the-chat).
 
-macOS may ask to allow Local Network access for the app that uses the connector and, the first time a file is opened in Studio, Accessibility or Automation access. Say yes, or turn it on later under System Settings > Privacy & Security.
+macOS may ask for Local Network access. Studio control can also require Accessibility, Screen & System Audio Recording and Automation. Check the program named by the macOS prompt or by `health_check` in the affected client. If the connector cannot identify the program, verify it in the prompt before changing permissions.
 
 For camera pictures, turn on **LAN Only Liveview** on the printer's screen, if you can before setup. That isn't LAN Only mode, which stays off. Pairing tests the camera if you allow it. The test picture is discarded. A normal health check skips the camera. If the camera shows a different certificate from the one you just confirmed, setup shows it and asks separately. If you turn Liveview on later, the camera works right away, unless it has a certificate of its own. In that case pair once more.
+
+### Optional named launcher for Claude Desktop
+
+Claude Desktop can run a local connector under its own macOS permission entry. To make the entry recognizable, choose **Bambu X2D Connector** during `bash setup.sh`. If Claude Desktop already has an entry, confirm the replacement separately. Building the launcher alone leaves that registration unchanged. Claude Code and Codex keep using the Python command.
+
+The launcher starts the Python interpreter and server in this checkout. Keep the checkout in place. Setup signs the app locally and verifies it before registration. It stores each build under `~/Library/Application Support/Bambu X2D MCP/Launchers/` so that syncing the checkout won't modify the signed app. Setup reuses an unchanged, verified build. Moving the checkout or changing the launcher can create a separate build and require new permissions.
+
+Building a new launcher needs Apple's command line tools. If the build fails, setup explains which step failed and keeps any existing Desktop registration. For a first installation you can choose Python instead. After switching launchers, quit Claude Desktop completely, reopen it and run `health_check` there.
 
 ## Optional AI skill
 
@@ -57,6 +65,8 @@ The [companion skill](skills/bambu-x2d/SKILL.md) teaches the client how to compa
 ## Upgrade
 
 Stop any background watch with `watch_print(action="stop")` and wait for it to stop. Quit the apps that use the connector. Keep a backup of the old folder. Copy `projects/` and `config.json` from the old folder into this one, then run `bash setup.sh` here. Your apps keep the old entry until the new one has been accepted. If the old config had the camera, network discovery or opening files in Studio turned off, it offers to turn them on. Slice old projects again before you print them.
+
+If you move the checkout and setup cannot safely replace a customized CLI registration, update only `command` and `args` in that client's existing `bambu-x2d` entry using the paths shown by setup. Keep its environment, tool restrictions and timeouts. Rerun setup to verify the new paths.
 
 **Moving to chat-only approval from an older version**
 
@@ -79,7 +89,7 @@ codex mcp add bambu-x2d -- "$PWD/.venv/bin/python" "$PWD/run_server.py"
 
 Codex stops waiting for a tool after 60 seconds. Setup offers to change that. By hand: add `tool_timeout_sec = 900` under `[mcp_servers.bambu-x2d]` in `~/.codex/config.toml`.
 
-For the Claude app, add this to `~/Library/Application Support/Claude/claude_desktop_config.json`, with your own path:
+For Claude Desktop using Python, add this to `~/Library/Application Support/Claude/claude_desktop_config.json` with your own paths. For the named launcher, use the full verified executable path printed by setup as `command` and an empty list for `args`.
 
 ```json
 {
@@ -175,7 +185,9 @@ Chat approval relies on your AI client to wait for your answer. The assistant re
 | Status, camera, monitoring and print planning | Available | Available |
 | For starting | One clearly identified, pre-sliced plate in Studio | Confirmed USB drive and a file server presenting the paired printer certificate |
 
-**Regular mode.** Sign in to Studio, select your X2D and keep the Mac awake and unlocked. Use English labels. Allow Accessibility and Screen & System Audio Recording for the host app. If Studio shows a name instead of the full serial, give the printer a unique name, check the serial and register the exact name from Studio. For example, if you named it Workshop X2D, run this in the connector folder.
+**Regular mode.** Sign in to Studio, select your X2D and keep the Mac awake and unlocked. Use English labels. Allow Accessibility and Screen & System Audio Recording for the verified program. If it is missing from the list, click + and add the path shown by `health_check`. Restart the client and check again. A permission change during print review requires a fresh review and chat approval.
+
+If Studio shows a name instead of the full serial, give the printer a unique name, check the serial and register the exact name from Studio. For example, if you named it Workshop X2D, run this in the connector folder.
 
 ```sh
 .venv/bin/python run_server.py --studio-name "Workshop X2D"

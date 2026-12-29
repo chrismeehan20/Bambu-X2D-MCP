@@ -56,6 +56,38 @@ def test_regular_mode_uses_studio_without_an_approval_dialog(api, printer, quick
     assert not printer.files and not printer.sent
 
 
+def test_permission_guidance_covers_clients_with_and_without_the_skill(api):
+    skill = Path(__file__).parents[1] / "skills/bambu-x2d/SKILL.md"
+    for source in (api.mcp.instructions, skill.read_text()):
+        text = " ".join(source.replace("`", "").split())
+        assert "control_print immediately" in text
+        assert "General screen control is limited to diagnosis and navigation" in text
+        assert "explicit consent" in text and "Never use it to grant permissions" in text
+        assert "start prints only through start_print" in text
+        assert "fresh start_print review and new chat approval" in text
+
+
+@pytest.mark.parametrize("after_review", [False, True])
+def test_missing_studio_permission_cannot_authorize_a_send(api, printer, quick, monkeypatch, no_mac, after_review):
+    printer.status.update(only_bambu_apps_may_control=True)
+    code = ""
+    if after_review:
+        desk, _, code = studio_offer(api, printer, monkeypatch)
+        monkeypatch.setattr(desk, "click", lambda *_: pytest.fail("unexpected Studio click"))
+
+    def denied():
+        raise api.control.ControlError("Missing Accessibility permission")
+
+    monkeypatch.setattr(api, "_desk", denied)
+    with pytest.raises(api.ToolError, match="Missing Accessibility permission"):
+        api.start_print("Sample", confirm=code)
+    assert not api._pending and not printer.files and not printer.sent
+    if after_review:
+        monkeypatch.setattr(api, "_desk", lambda: desk)
+        with pytest.raises(api.ToolError, match="unknown, used"):
+            api.start_print("Sample", confirm=code)
+
+
 @pytest.mark.parametrize("local", [False, True])
 def test_approval_setting_change_voids_existing_confirmation(api, printer, no_mac, local):
     configure(api, confirm_print_on_mac=local)

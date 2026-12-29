@@ -1,5 +1,11 @@
 # Bambu X2D MCP changes
 
+## Unreleased
+
+- Identify the program responsible for macOS permissions when possible. On an inconclusive lookup, ask the user to verify the program in the macOS prompt.
+- Offer a locally signed **Bambu X2D Connector** launcher for Claude Desktop. Keep verified builds in Application Support and retain existing registrations if a new build fails. Claude Code and Codex keep their Python commands and custom settings.
+- Pause only the action that requires a missing permission. Keep AI print starts inside the connector’s review and approval flow in both modes. General screen assistance requires consent and is limited to navigation and diagnosis.
+
 ## 0.3.1
 
 - Serialize camera access across local clients, retain the initial video packets and close camera sessions cleanly. Reconnect once when a stream stalls. Discard corrupt and late frames.

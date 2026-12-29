@@ -67,6 +67,8 @@ def test_setup_asks_once(config, monkeypatch, capsys):
     monkeypatch.setattr(conn, "_yes", lambda q: bool(asked.append(q)))
     monkeypatch.setattr(setup_cli, "add_to_claude_app", lambda *_: True)
     monkeypatch.setattr(setup_cli, "add_to_cli", lambda *_: True)
+    monkeypatch.setattr(setup_cli, "let_codex_wait", lambda *a, **kw: None)
+    monkeypatch.setattr(setup_cli, "_ask", lambda *_: pytest.fail("unexpected setup question"))
     for _ in range(2):
         setup_cli.run(config, lambda _: {"checks": [], "overall": "ok"})
     assert len(asked) == 1 and json.loads(config.read_text())["allow_control"] is False

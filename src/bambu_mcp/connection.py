@@ -19,7 +19,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from . import debuglog, printer as prn
+from . import debuglog, mac_permissions, printer as prn
 
 
 class ConfigurationError(RuntimeError):
@@ -307,9 +307,10 @@ def _why_unreachable(ip: str, e: OSError, in_terminal: bool = False) -> str | No
     if isinstance(e, ConnectionRefusedError):
         return (f"{ip} refused the connection. Either the printer has another address now, or it's on another network, such as "
                 f"guest Wi-Fi, and the router blocks the way. {same}")
-    return (f"No answer from {ip}. Check that the printer is on. {same}" + (
-        "" if in_terminal else " If they match, macOS may be blocking this app: see System Settings > Privacy & Security > "
-        "Local Network."))
+    detail = f"No answer from {ip}. Check that the printer is on. {same}"
+    if not in_terminal:
+        detail += " If they match, macOS may be blocking access. " + mac_permissions.advice("Local Network")
+    return detail
 
 
 def not_found() -> str:

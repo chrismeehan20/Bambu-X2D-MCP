@@ -13,7 +13,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from . import slicer, studio_focus
+from . import mac_permissions, slicer, studio_focus
 from .control import ControlError
 from .studio_ui import BeforeInput, PRESET_TITLE, Target, Window, Word, _document
 
@@ -83,13 +83,13 @@ class MacDesk:
         """Inspect permissions without prompting, unless explicitly asked during a control request."""
         out = []
         if not self.ax.AXIsProcessTrusted():
-            out.append("Turn on this app under System Settings > Privacy & Security > Accessibility.")
+            out.append(mac_permissions.advice("Accessibility", missing=True))
         allowed = getattr(self.quartz, "CGPreflightScreenCaptureAccess", None)
         if not allowed or not allowed():
             if request and allowed:
                 self.quartz.CGRequestScreenCaptureAccess()
-            out.append("Turn on this app under System Settings > Privacy & Security > Screen & System Audio Recording, then quit "
-                       "and reopen it. It's needed to read Studio's Send window before anything is pressed.")
+            out.append(mac_permissions.advice("Screen & System Audio Recording", missing=True) +
+                       " After changing this permission, quit and reopen the client so it can read Studio's Send window.")
         return out
 
     @staticmethod
@@ -380,7 +380,8 @@ class MacDesk:
             except subprocess.TimeoutExpired as exc:
                 raise ControlError("macOS timed out reading Studio's window.") from exc
             except (OSError, subprocess.CalledProcessError) as exc:
-                raise ControlError("macOS couldn't read Studio's window. Check Screen Recording permission.") from exc
+                raise ControlError("macOS couldn't read Studio's window. " +
+                                   mac_permissions.advice("Screen & System Audio Recording")) from exc
             if self._window_id(window) != wid:
                 raise ControlError("Studio's window changed during capture.")
             return picture

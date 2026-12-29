@@ -22,7 +22,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import connection, control, profiles, slicer
+from . import connection, control, mac_permissions, profiles, slicer
 from . import printer as prn
 
 OK, WARN, FAIL, SKIP = "ok", "warn", "fail", "skipped"
@@ -171,7 +171,7 @@ def run(config: Path, cache: Path, include_camera: bool = False, include_gui: bo
         checks.append(_c("printer_status", FAIL, str(e)))
     except OSError as e:
         checks.append(_c("printer_status", FAIL, f"Cannot reach the paired X2D ({type(e).__name__}).",
-                         "Check printer.ip, Wi-Fi and the MCP host's Local Network permission."))
+                         "Check printer.ip and Wi-Fi. " + mac_permissions.advice("Local Network")))
     except Exception as e:
         checks.append(_c("printer_status", FAIL, f"Could not read the X2D report ({type(e).__name__})."))
 
@@ -220,7 +220,7 @@ def _studio_window(include_gui: bool) -> dict:
             g = slicer.gui_check(pid, deadline=deadline)
             if g.get("automation_allowed") is False:
                 return _c(key, WARN, "macOS denied access to Studio’s open window.",
-                          "Check Accessibility and Automation for the host app in System Settings > Privacy & Security.")
+                          mac_permissions.advice(g.get("permission", "Accessibility and Automation")))
             if g.get("open_project_item"):
                 if g.get("via_accessibility"):
                     detail = ("System Events did not respond. Automation remains unverified." if g.get("timed_out")
@@ -301,7 +301,7 @@ def _control(report: dict | None, include_gui: bool, cfg: dict | None = None) ->
         return _c("printer_control", WARN, "The printer takes commands only from Bambu's apps, so Studio's buttons have to be "
                   "pressed. macOS doesn't allow that yet.", " ".join(missing))
     target = "its configured name" if name else "its serial number (or configure --studio-name)"
-    return _c("printer_control", OK, f"Studio permissions available. Studio must identify this printer by {target}.")
+    return _c("printer_control", OK, f"Accessibility and screen recording available. Studio must identify this printer by {target}.")
 
 
 def _finish(checks: list[dict], versions: dict, cache: Path) -> dict:

@@ -175,10 +175,12 @@ def test_failed_client_update_keeps_old_registration_and_reports_failure(config,
         nonlocal registered
         if args[2] == "remove":
             registered = False
-        return SimpleNamespace(returncode=int(args[2] == "add"), stdout="", stderr="simulated refusal")
+        refused = args[2] == "add" or args[2] == "get" and args[3].endswith("-new")
+        return SimpleNamespace(returncode=int(refused), stdout="", stderr="simulated refusal")
 
     monkeypatch.setattr(connection, "at_terminal", lambda: True)
     monkeypatch.setattr(setup_cli, "add_to_claude_app", lambda *args: None)
+    monkeypatch.setattr(setup_cli, "_cli_entry", lambda tool, name: {"command": "old"} if name == setup_cli.NAME else None)
     monkeypatch.setattr(setup_cli.shutil, "which", lambda name: "mock-codex" if name == "codex" else None)
     monkeypatch.setattr(setup_cli.subprocess, "run", command)
     monkeypatch.setattr("builtins.input", lambda *_: "y")

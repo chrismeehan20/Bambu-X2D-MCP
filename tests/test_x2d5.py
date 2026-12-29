@@ -370,6 +370,8 @@ def codex(monkeypatch):
         return SimpleNamespace(returncode=0 if ok else 1, stdout=out, stderr="")
 
     monkeypatch.setattr(setup_cli.shutil, "which", lambda name: name)
+    monkeypatch.setattr(setup_cli, "_cli_entry", lambda tool, name: (
+        {"command": state.servers[name][0], "args": state.servers[name][1:]} if name in state.servers else None))
     monkeypatch.setattr(setup_cli.subprocess, "run", run)
     monkeypatch.setattr("builtins.input", lambda *_: "y")
     state.add = lambda: setup_cli.add_to_cli("codex", "Codex", [])
