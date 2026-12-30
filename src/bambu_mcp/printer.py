@@ -855,8 +855,10 @@ class _TlsRelay:
                     return
                 self._socks.append(here)
                 self._here = here
+            # Only a backstop. At the same length as the timer, an idle socket could
+            # end the session first, before PyAV sends TEARDOWN.
             for sock in (here, self.remote):
-                sock.settimeout(self.timeout)
+                sock.settimeout(self.timeout + 2)
             threading.Thread(target=self._pump, args=(self.remote, here, None), daemon=True).start()
             local = f"rtsp://127.0.0.1:{self.local_port}".encode()
             remote = f"rtsps://{self.ip}:{self.port}".encode()

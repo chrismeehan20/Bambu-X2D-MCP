@@ -132,3 +132,19 @@ def test_camera_without_video_is_named_and_its_session_is_closed(monkeypatch, si
         assert time.monotonic() - started < 3
         server.join(timeout=2)
         assert not server.is_alive() and requests[-len(expected):] == expected
+
+
+def test_a_late_cutoff_still_closes_the_session(monkeypatch):
+    """The timer can run a little late. No idle timeout may drop the session before it."""
+    remote, camera = socket.socketpair()
+    monkeypatch.setattr(prn, "_connect_tls", lambda *_: remote)
+    expire = prn._TlsRelay._expire
+    monkeypatch.setattr(prn._TlsRelay, "_expire", lambda relay: (time.sleep(.05), expire(relay)))
+    requests = []
+    with camera:
+        server = threading.Thread(target=_answer_without_video, args=(camera, requests, False), daemon=True)
+        server.start()
+        with pytest.raises(prn.NoCameraFrame, match="sent no video"):
+            prn.camera_snapshot("192.0.2.1", "placeholder", timeout=1.5, fingerprint="b" * 64)
+        server.join(timeout=2)
+        assert requests[-2:] == ["PLAY", "TEARDOWN"]
