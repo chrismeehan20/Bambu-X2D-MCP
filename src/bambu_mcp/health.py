@@ -146,7 +146,6 @@ def run(config: Path, cache: Path, include_camera: bool = False, include_gui: bo
                          "profiles.py find_system_dir() / resolve()"))
 
     permissions = _studio_permissions(include_gui)
-    checks.append(_studio_window(include_gui))
 
     # Pairing is local-only. An unpaired server remains useful for preparing and slicing projects.
     report = None
@@ -176,6 +175,7 @@ def run(config: Path, cache: Path, include_camera: bool = False, include_gui: bo
     except Exception as e:
         checks.append(_c("printer_status", FAIL, f"Could not read the X2D report ({type(e).__name__})."))
 
+    checks.append(_studio_window(include_gui, report=report, permissions=permissions))
     if may:
         checks.append(_control(report, include_gui, cfg, permissions))
         checks.append(_print_confirmation(cfg, include_gui))
@@ -214,7 +214,7 @@ def _studio_permissions(include_gui: bool) -> dict:
     return mac_permissions.preflight(getattr(desk, "ax", None), getattr(desk, "quartz", None))
 
 
-def _studio_window(include_gui: bool) -> dict:
+def _studio_window(include_gui: bool, *, report=None, permissions=None) -> dict:
     key = "studio_window"
     if not include_gui:
         return _c(key, SKIP, "Studio window checks are disabled for this request or by allow_gui.")
@@ -224,27 +224,54 @@ def _studio_window(include_gui: bool) -> dict:
         running = slicer.studio_gui_instances()
         if not running:
             return _c(key, SKIP, "Open Studio to check the running window.")
-        pids = MacDesk().health_pids(pid for pid, _ in running)
+        desk = MacDesk()
+        pids = desk.health_pids(pid for pid, _ in running)
         if not pids:
             return _c(key, WARN, "No visible Studio document without a blocking dialog could be verified.",
                       "Show the Studio window and check for an open prompt.")
+        # During a confirmed active print only, the matching background document is
+        # useful even if Studio is too busy to service an optional menu query.
+        active = None
+        if (len(running) == len(pids) == 1 and report and report.get("identity_verified") is True
+                and report.get("model") == "X2D" and report.get("state") == "RUNNING"
+                and permissions and permissions.get("accessibility") is True
+                and permissions.get("screen_recording") is True):
+            active = desk.background_job_window(pids[0], report.get("job"))
         # A stale background project must not mask an accessible document.
         # Cap both the number of probes and their combined elapsed time.
-        for pid in pids[:3]:
-            g = slicer.gui_check(pid, deadline=deadline)
+        candidates = pids[:3]
+        for index, pid in enumerate(candidates):
+            limit = min(deadline, time.monotonic() + 4) if index + 1 < len(candidates) else deadline
+            if active:
+                limit = min(limit, time.monotonic() + 3)
+            g = slicer.gui_check(pid, deadline=limit)
             if g.get("automation_allowed") is False:
                 return _c(key, WARN, "macOS denied access to Studio’s open window.",
                           mac_permissions.advice(g.get("permission", "Accessibility and Automation")))
             if g.get("open_project_item"):
+                if g.get("verified_process"):
+                    return _c(key, OK, "System Events verified the Studio process. Accessibility found the enabled Open Project menu.")
                 if g.get("via_accessibility"):
                     detail = ("System Events did not respond. Automation remains unverified." if g.get("timed_out")
                               else "System Events reported no windows.")
                     return _c(key, OK, f"Accessibility found the Open Project menu. {detail}")
                 return _c(key, OK, "Automation allowed and Open Project menu found.")
+            if (active and g.get("menu_timeout") and g.get("automation_allowed") is True
+                    and desk.background_job_window(pid, report["job"]) == active):
+                return {**_c(key, SKIP, "Studio's background window matches the running X2D job. "
+                             "Studio did not answer the menu check. Open Project remains unverified.",
+                             "Leave the print running. Check the menu again when Studio is responsive."),
+                        "active_job_visible": True, "menu_verified": False}
             if time.monotonic() >= deadline:
                 break
     except Exception as exc:
         return _c(key, WARN, f"Could not inspect Studio ({type(exc).__name__}).")
+    if g.get("menu_timeout"):
+        return _c(key, WARN, "System Events verified Studio, but its Accessibility menu did not respond in time.",
+                  "Check the Studio window for prompts when convenient. This read-only check leaves focus alone.")
+    if g.get("via_accessibility") and g.get("windows"):
+        return _c(key, WARN, "Accessibility found Studio's window but could not verify an enabled Open Project command.",
+                  "Check Studio's File menu and any open dialogs.")
     if g.get("automation_allowed") is not True:
         detail = "Studio did not respond in time." if g.get("timed_out") else "Studio’s window could not be inspected."
         return _c(key, WARN, detail, "Bring the intended Studio window to the front, check for a prompt and retry the health check.")
@@ -341,7 +368,7 @@ def _finish(checks: list[dict], versions: dict, cache: Path) -> dict:
     if prev:
         out["last_good_check"] = prev.get("checked_at")
     # Keep the last complete baseline when pairing, network or preset checks are inconclusive.
-    if overall == OK:
+    if overall == OK and not any(c.get("menu_verified") is False for c in checks):
         base = {"studio_version": versions.get("studio") or prev.get("studio_version"),
                 "firmware": versions.get("firmware") or prev.get("firmware"),
                 "checked_at": time.strftime("%Y-%m-%d %H:%M")}

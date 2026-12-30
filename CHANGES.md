@@ -6,6 +6,15 @@
 - End a stalled camera session with TEARDOWN before disconnecting. Only successful reads did so before, which left it to the printer to notice an abandoned session before the reconnect.
 - Reconnect once when the camera accepts a connection but never answers. This was treated as a decoding error and not retried.
 
+## 0.3.4
+
+- Check Studio in the background without activating it. Verify the process through System Events and read the window list and Open Project menu directly with batched Accessibility queries. Recheck a briefly empty macOS application list before reporting a missing process.
+- If a paired X2D is printing and the same single background window matches that job before and after a stalled menu check, report the menu as unverified. Preserve the last complete diagnostic baseline.
+- Wait for a stable, enabled Print plate button on the verified Studio preview. Recheck the label, button, window and pointer after hover. Open the dialog once without relying on a keyboard shortcut.
+- Check that Studio retains focus while selecting the file. Repeat only read-only window scans if macOS invalidates a window reference during a transition.
+- Report a blocked review separately from a potentially dispatched print. Include a cropped toolbar image when available and tell clients to check for an active job before considering a fresh review.
+- Pause repeat attempts on the same slice for a minute across local clients after an unconfirmed Print plate click. Keep the existing single-use approval and final Send checks.
+
 ## 0.3.3
 
 - Reuse one verified Studio preview across projects and clients in a workspace. Leave personal windows, edited documents and older untracked previews alone.
