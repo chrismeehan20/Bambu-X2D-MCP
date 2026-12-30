@@ -90,7 +90,7 @@ Starting with v0.3.3, you can upgrade an existing installation without rerunning
 
    ```sh
    rsync -rlt --exclude=/config.json --exclude=/projects/ --exclude=/.venv/ --exclude=/.cache/ \
-     "/path/to/Bambu-X2D-MCP-0.3.3/" ./
+     "/path/to/Bambu-X2D-MCP-0.3.4/" ./
    ```
 
 3. Run `bash setup.sh --upgrade` in that same folder. It installs the locked Python dependencies. If Claude Desktop uses the named launcher, it verifies the signature before and after the update and checks that the launcher executable and registration stayed the same. It also works with the existing Python command or with Claude Code and Codex alone. This command skips launcher builds and permission requests. macOS still decides whether an existing grant applies.
@@ -194,6 +194,14 @@ Use a Claude Code or Codex session connected to the Mac running this connector. 
 - **Regular mode** still automates Studio. Leave the Mac unlocked with Studio signed in, the correct printer selected and `allow_gui` enabled. If Studio opens an unexpected prompt, the connector stops and reports it.
 - Use the same running MCP session for review and approval. After a restart or client switch, request another review. Always check printer status before retrying an uncertain send.
 
+### When Print plate is unavailable
+
+In regular mode, keep the pointer free while Studio opens a print review. The connector looks for the English **Print plate** label inside the enabled green part of the toolbar button. The arrow beside a disabled button can still be green. The connector waits for two consistent readings, moves the pointer and verifies the button again before clicking once. Only a separate, approved request can press **Send**.
+
+If Studio blocks a review, the assistant should show the problem and any toolbar or prompt image, check `printer_status` and compare the full job name. A manual start can already be running. After a missing dialog or an unconfirmed Print plate click, clients sharing the workspace pause further attempts on that slice for one minute. Check Studio for a delayed dialog. Wait for a new request and fresh approval before starting a print. If Send itself might have been pressed, check the outcome and never resend automatically.
+
+These instructions travel with the MCP server to Claude Desktop, Claude Code and ChatGPT or Codex sessions using this local connector. The companion skills include the same recovery steps. Developer Mode continues to use the direct printer connection.
+
 ### Focus and Studio updates
 
 Status, camera checks and command-line slicing run in the background. A regular-mode print review or Send can briefly bring Studio to the front. Studio on macOS ignored background mouse clicks during hardware testing. After automated controls the connector tries to return focus to your previous app if the verified Studio process still has focus. It leaves your new selection alone if it detects an intervening switch. A document you explicitly asked to open stays in Studio.
@@ -206,7 +214,11 @@ Only the verified English BBL preset layout is supported. Application installers
 
 Clients sharing one installation take turns reading the camera. A snapshot has a bounded wait and one reconnect if the video stalls. The connector checks permission and pairing again before reconnecting. It never substitutes an earlier frame for a missing live view. If a view is unavailable, close other camera viewers and try `health_check(include_camera=true)`. Use a separate physical check when needed.
 
-The Studio window diagnostic prefers visible documents without blocking dialogs. It limits the time spent on unresponsive windows and can check a menu directly through Accessibility if System Events stalls. Finding the menu this way does not verify Automation permission. If Studio stops responding in the background before a job action, the connector can bring the uniquely identified job window forward once and repeat the window checks. It never retries a click. Diagnostics and preset inspection leave focus alone.
+The Studio window diagnostic prefers visible documents without blocking dialogs. On supported Macs, it asks System Events to verify the Studio process, then reads the window list and the enabled **Open Project** command directly through Accessibility. It batches menu reads and briefly rechecks an empty macOS application list. A missing permission, disabled command or unresponsive window normally produces a warning. Finding a menu through Accessibility alone cannot verify Automation permission.
+
+During a live print, the paired X2D and a single background Studio window may agree on the exact job even when Studio is too busy to answer the menu check. If the same window matches before and after this check, `health_check` reports `studio_window` as `skipped` with `active_job_visible: true` and `menu_verified: false`. This partial check preserves the previous complete baseline. It cannot authorize a click or a print. A foreground window, another job, a changed window or a visible dialog rules out this fallback.
+
+Diagnostics and preset inspection leave focus alone. If Studio stops responding in the background before a requested job action, the connector can bring the uniquely identified job window forward once and repeat the window checks. It never retries a click.
 
 ### How starting a print works
 

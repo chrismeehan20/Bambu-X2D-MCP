@@ -20,7 +20,7 @@ import zipfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from . import mac_permissions, toolpath
+from . import mac_permissions, studio_focus, toolpath
 from .debuglog import log as log_mod, setup as _log_setup
 
 _log_setup()
@@ -436,10 +436,61 @@ end openItem
 '''
 
 _LOAD_SCRIPT = _OPEN_MENU + r'''
+on activePid()
+  tell application "System Events" to return unix id of first application process whose frontmost is true
+end activePid
+
+-- Activation is asynchronous. Wait for a stable foreground PID without
+-- reactivating Studio if the user switches apps in the meantime.
+on settleFocus(previousPid, thePid)
+  set stable to 0
+  repeat 40 times
+    set currentPid to my activePid()
+    if currentPid is thePid then
+      set stable to stable + 1
+      if stable is 3 then return true
+    else if stable > 0 or currentPid is not previousPid then
+      return false
+    end if
+    delay 0.1
+  end repeat
+  return false
+end settleFocus
+
+-- Return directly without requesting chooser cleanup. The user may have
+-- switched apps or taken over the panel. Return can already open the path.
+on focusLost(stageName, submitted)
+  set resultType to "blocked:"
+  if submitted then set resultType to "error:"
+  return resultType & "Studio lost focus " & stageName & ". Check the preview and any Open dialog before requesting a new review."
+end focusLost
+
+-- A sheet may appear or vanish between counting and indexing the windows.
+-- Start the entire survey over on a stale reference. No action is replayed.
+on survey(p, kindToRead)
+  repeat with attempt from 1 to 4
+    try
+      if kindToRead is "chooser" then return my scanChooser(p)
+      return my scanTitle(p)
+    on error errm number errnum
+      if errnum is not in {-1719, -1728} or attempt is 4 then error errm number errnum
+      delay 0.1
+    end try
+  end repeat
+end survey
+
+on openChooser(p)
+  return my survey(p, "chooser")
+end openChooser
+
+on mainTitle(p)
+  return my survey(p, "document")
+end mainTitle
+
 -- System Events resolves a returned window specifier by name, sometimes in
 -- another Studio process. Keep only indices, always relative to the PID.
 -- The third item distinguishes a standalone panel from an attached sheet.
-on openChooser(p)
+on scanChooser(p)
   tell application "System Events"
     set foundPanel to {"", 0, 0}
     repeat with i from 1 to (count windows of p)
@@ -466,14 +517,14 @@ on openChooser(p)
     end repeat
     return foundPanel
   end tell
-end openChooser
+end scanChooser
 
 on dialogState(p)
   return item 1 of my openChooser(p)
 end dialogState
 
 -- Require the same single standard document as the native ownership check.
-on mainTitle(p)
+on scanTitle(p)
   tell application "System Events"
     set documentTitle to missing value
     repeat with i from 1 to (count windows of p)
@@ -487,7 +538,7 @@ on mainTitle(p)
     if documentTitle is missing value then return ""
     return documentTitle
   end tell
-end mainTitle
+end scanTitle
 
 on sameDocument(p, thePid, oldTitle)
   tell application "System Events"
@@ -536,7 +587,11 @@ end closeOurChooser
 on run argv
   set thePid to (item 1 of argv) as integer
   set oldTitle to item 4 of argv
-  set outcome to my loadProject(thePid, item 2 of argv, item 3 of argv, oldTitle, item 5 of argv)
+  set previousPid to my activePid()
+  if (count argv) > 5 then
+    if previousPid is not ((item 6 of argv) as integer) then return "blocked:Focus changed before opening the preview. Check Studio before requesting a new review."
+  end if
+  set outcome to my loadProject(thePid, item 2 of argv, item 3 of argv, oldTitle, item 5 of argv, previousPid)
   if outcome starts with "chooser " then
     tell application "System Events"
       set processId to id of first process whose unix id is thePid
@@ -548,7 +603,7 @@ on run argv
   return outcome
 end run
 
-on loadProject(thePid, filePath, wantTitle, oldTitle, expectedFolder)
+on loadProject(thePid, filePath, wantTitle, oldTitle, expectedFolder, previousPid)
   tell application "System Events"
     set processId to id of first process whose unix id is thePid
     set p to a reference to application process id processId
@@ -560,21 +615,19 @@ on loadProject(thePid, filePath, wantTitle, oldTitle, expectedFolder)
     if not my sameDocument(p, thePid, oldTitle) then return "blocked:Studio's preview changed"
 
     -- Bring Studio forward and WAIT for it: every keystroke below goes to the system-frontmost app.
-    set frontmost of p to true
-    repeat 20 times
-      if frontmost of p then exit repeat
-      delay 0.1
-    end repeat
-    if not (frontmost of p) then return "error: Bambu Studio would not come to the front"
+    if (my activePid()) is not previousPid then return "blocked:Focus changed before opening the preview. Check Studio before requesting a new review."
+    if previousPid is not thePid then set frontmost of p to true
+    if not my settleFocus(previousPid, thePid) or not (frontmost of p) then return "blocked:Studio did not keep focus before Open Project. Check for prompts and leave Studio in front for the next review."
 
     -- Only use a verified menu item. An existing chooser or prompt belongs to the user.
     if (my dialogState(p)) is not "" then return "blocked:Studio's dialog changed"
     try
       set itemToOpen to my openItem(p)
-      if not (enabled of itemToOpen) then return "blocked:The Open Project menu is disabled"
       if not my sameDocument(p, thePid, oldTitle) then return "blocked:Studio's preview changed"
       if (my dialogState(p)) is not "" then return "blocked:Studio's dialog changed"
-      if not (frontmost of p) then return "blocked:Studio lost focus"
+      set menuEnabled to enabled of itemToOpen
+      if not (frontmost of p) then return my focusLost("before Open Project", false)
+      if not menuEnabled then return "blocked:The Open Project menu is disabled"
       click itemToOpen
     on error errm
       return "error: Cannot use Open Project [" & errm & "]"
@@ -582,6 +635,7 @@ on loadProject(thePid, filePath, wantTitle, oldTitle, expectedFolder)
     set dlg to "timeout"
     repeat 40 times
       delay 0.2
+      if not (frontmost of p) then return my focusLost("while opening the file chooser", false)
       set s to my dialogState(p)
       if s is not "" then
         set dlg to s
@@ -591,7 +645,7 @@ on loadProject(thePid, filePath, wantTitle, oldTitle, expectedFolder)
     if dlg starts with "modal:" then return "blocked:Studio first asked about " & (text 7 thru -1 of dlg) & ". Cancel that question to leave your open project as it is"
     if dlg is not "open_panel" then return "error: the Open dialog never appeared (Studio may be busy)"
 
-    if not (frontmost of p) then return "chooser error: Bambu Studio lost focus before the path could be entered"
+    if not (frontmost of p) then return my focusLost("before entering the preview path", false)
 
     -- The path field must belong to a freshly opened chooser in this process.
     set my openedPanel to my openChooser(p)
@@ -601,15 +655,16 @@ on loadProject(thePid, filePath, wantTitle, oldTitle, expectedFolder)
     if item 3 of my openedPanel is 1 then set chooser to a reference to sheet 1 of window idx of p
     if not my sameDocument(p, thePid, oldTitle) then return "chooser blocked:Studio's preview changed"
     if (count of sheets of chooser) is not 0 then return "chooser blocked:Check the Open dialog"
-    if (name of chooser) is not "Open" or not (frontmost of p) then return "chooser blocked:Studio lost focus"
+    if (name of chooser) is not "Open" or not (frontmost of p) then return my focusLost("before Go to Folder", false)
     keystroke "g" using {command down, shift down}
     repeat 50 times
       delay 0.1
+      if not (frontmost of p) then return my focusLost("while opening Go to Folder", false)
       if (my openChooser(p)) is not my openedPanel then return "chooser blocked:The Open dialog changed"
       if (count of sheets of chooser) > 0 then exit repeat
     end repeat
 
-    if not (frontmost of p) then return "chooser blocked:Studio lost focus before path entry"
+    if not (frontmost of p) then return my focusLost("before path entry", false)
     if (count of sheets of chooser) is not 1 then return "chooser blocked:Check the Go to Folder sheet"
     -- AXFocusedUIElement returns a name-based specifier which can target a different Studio.
     if (value of attribute "AXIdentifier" of sheet 1 of chooser) is not "GoToWindow" then return "chooser blocked:Check the Go to Folder sheet"
@@ -618,16 +673,24 @@ on loadProject(thePid, filePath, wantTitle, oldTitle, expectedFolder)
     if not my sameDocument(p, thePid, oldTitle) then return "chooser blocked:Studio's preview changed"
     if (my openChooser(p)) is not my openedPanel then return "chooser blocked:The Open dialog changed"
     if (value of attribute "AXIdentifier" of entry) is not "PathTextField" or not (value of attribute "AXFocused" of entry) then return "chooser blocked:The focused field changed"
-    if not (frontmost of p) then return "chooser blocked:Studio lost focus"
+    if not (frontmost of p) then return my focusLost("before entering the preview path", false)
     set value of entry to filePath
     delay 0.4
     if not my sameDocument(p, thePid, oldTitle) then return "chooser blocked:Studio's preview changed"
     if (my openChooser(p)) is not my openedPanel then return "chooser blocked:The Open dialog changed"
     if (count of sheets of chooser) is not 1 or (value of entry) is not filePath then return "chooser blocked:Check path field"
     if (value of attribute "AXIdentifier" of entry) is not "PathTextField" or not (value of attribute "AXFocused" of entry) then return "chooser blocked:The focused field changed"
-    if not (frontmost of p) then return "chooser blocked:Studio lost focus"
+    if not (frontmost of p) then return my focusLost("before accepting the preview path", false)
     key code 36
     delay 0.7
+    -- The path sheet can still be animating out. Never submit it again.
+    repeat 12 times
+      if not (frontmost of p) then return my focusLost("after accepting the preview path", true)
+      if (my openChooser(p)) is not my openedPanel then exit repeat
+      if (count of sheets of chooser) is not 1 then exit repeat
+      if (value of attribute "AXIdentifier" of sheet 1 of chooser) is not "GoToWindow" then exit repeat
+      delay 0.15
+    end repeat
     if (my openChooser(p)) is my openedPanel then
       if (count of sheets of chooser) is not 0 then return "chooser blocked:Check the Go to Folder sheet"
       if not my sameDocument(p, thePid, oldTitle) then return "chooser blocked:Studio's preview changed"
@@ -638,7 +701,8 @@ on loadProject(thePid, filePath, wantTitle, oldTitle, expectedFolder)
       -- A unique, private, single-file folder for each open. Check where Go to Folder actually landed.
       if (count pop up buttons of controls) is not 1 then return "chooser blocked:Check the preview folder"
       if (value of pop up button 1 of controls) is not expectedFolder then return "chooser blocked:The selected folder changed"
-      if (my openChooser(p)) is not my openedPanel or not (frontmost of p) then return "chooser blocked:Studio lost focus"
+      if (my openChooser(p)) is not my openedPanel then return "chooser error:The Open dialog changed after entering the preview path."
+      if not (frontmost of p) then return my focusLost("after entering the preview path", true)
       click button "Open" of controls
     end if
 
@@ -689,12 +753,39 @@ end run
 '''
 
 
+_AUTOMATION_CHECK_SCRIPT = r'''
+on run argv
+  set thePid to (item 1 of argv) as integer
+  tell application "System Events" to return unix id of first application process whose unix id is thePid
+end run
+'''
+
+
 def gui_check(pid: int, *, deadline: float | None = None) -> dict:
     """Inspect a single Studio window. Native menu visibility does not grant Automation permission."""
     end = time.monotonic() + 4 if deadline is None else deadline
     remaining = end - time.monotonic()
     if remaining <= 0:
         return {"automation_allowed": None, "open_project_item": None, "timed_out": True}
+    from .mac_desk import MacDesk, _AXTimeout
+    try:
+        desk = MacDesk()
+        native = hasattr(getattr(desk, "ax", None), "AXUIElementCopyMultipleAttributeValues") and desk.ax.AXIsProcessTrusted()
+    except (ImportError, RuntimeError, OSError):
+        native = False
+    if native:
+        # System Events may report zero windows or block on a background app. Only ask it
+        # for the process identity. Read the actual windows and menu directly over AX.
+        result = _probe_gui(pid, timeout=min(2., max(.01, end - time.monotonic())), identity_only=True)
+        if result["automation_allowed"] is not True:
+            return result
+        try:
+            count, found = desk.open_project_menu(pid, deadline=end)
+        except _AXTimeout:
+            result.update(menu_timeout=True, timed_out=True)
+        else:
+            result.update(windows=count, open_project_item=found, via_accessibility=True, verified_process=True)
+        return result
     result = _probe_gui(pid, timeout=min(2.0, remaining))
     if result["automation_allowed"] is False or not (result.get("timed_out") or result.get("windows") == 0):
         return result
@@ -702,7 +793,6 @@ def gui_check(pid: int, *, deadline: float | None = None) -> dict:
     # An independent read has its own small share of the same overall budget.
     if time.monotonic() < end:
         try:
-            from .mac_desk import MacDesk
             count, found = MacDesk().open_project_menu(pid, deadline=min(end, time.monotonic() + 2))
             if count:
                 result.update(windows=count, open_project_item=found, via_accessibility=True)
@@ -719,9 +809,10 @@ def _denied_permission(error: str) -> str | None:
     return None
 
 
-def _probe_gui(pid: int, *, timeout: float) -> dict:
+def _probe_gui(pid: int, *, timeout: float, identity_only: bool = False) -> dict:
     try:
-        r = subprocess.run(["osascript", "-", str(pid)], input=_GUI_CHECK_SCRIPT,
+        script = _AUTOMATION_CHECK_SCRIPT if identity_only else _GUI_CHECK_SCRIPT
+        r = subprocess.run(["osascript", "-", str(pid)], input=script,
                            capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return {"automation_allowed": None, "open_project_item": None, "timed_out": True}
@@ -731,6 +822,9 @@ def _probe_gui(pid: int, *, timeout: float) -> dict:
         if denied:
             return {"automation_allowed": False, "open_project_item": None, "timed_out": False, "permission": denied}
         return {"automation_allowed": None, "open_project_item": None, "timed_out": "-1712" in err or "-25204" in err}
+    if identity_only:
+        verified = r.stdout.strip() == str(pid)
+        return {"automation_allowed": True if verified else None, "open_project_item": None}
     match = re.fullmatch(r"ok:(yes|no):([0-9]+)", r.stdout.strip())
     if not match:
         return {"automation_allowed": None, "open_project_item": None}
@@ -748,9 +842,19 @@ def _load_in_running_studio(pid: int, path: Path, expected_title: str) -> str:
             or not expected_title.strip() or expected_title.lstrip().startswith("*")):
         return "blocked:Expected a verified, unmodified Studio preview."
     want = _expected_title(path)
+    command = ["osascript", "-", str(pid), str(path), want, expected_title, path.parent.name]
+    # A print review may already have activated its verified window to wake
+    # Studio. Otherwise only take focus from the app where the review began.
+    if studio_focus._interaction.get() is not None:
+        try:
+            previous = studio_focus._front_pid()
+            if not previous or (previous != pid and not studio_focus.track_preview(pid, waking=True)):
+                return "blocked:Focus changed before opening the preview. Check Studio before requesting a new review."
+        except (OSError, subprocess.SubprocessError):
+            return "blocked:Could not verify the foreground app. Leave Studio in front for the next review."
+        command.append(str(previous))
     try:
-        r = subprocess.run(["osascript", "-", str(pid), str(path), want, expected_title, path.parent.name],
-                           input=_LOAD_SCRIPT, capture_output=True, text=True, timeout=120)
+        r = subprocess.run(command, input=_LOAD_SCRIPT, capture_output=True, text=True, timeout=120)
     except subprocess.TimeoutExpired:
         log_mod.getChild("open_in_studio").warning("pid=%s path=%s TIMED OUT", pid, path)
         return "error: timed out driving Bambu Studio"
@@ -762,6 +866,9 @@ def _load_in_running_studio(pid: int, path: Path, expected_title: str) -> str:
         denied = _denied_permission(tail)
         if denied:
             return "error: macOS denied access to the open window. " + mac_permissions.advice(denied)
+        if re.search(r"\(-17(?:19|28)\)", tail):
+            return ("error: Studio's windows changed during file selection. Check the preview and any Open dialog. "
+                    "Do not repeat the open automatically.")
         return "error: " + tail
     return r.stdout.strip()
 

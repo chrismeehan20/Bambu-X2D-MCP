@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import tempfile
 import time
@@ -11,6 +12,40 @@ from pathlib import Path
 from . import control, workspace as ws
 
 WAIT_SECONDS = 240
+REVIEW_HOLD_SECONDS = 60
+
+
+def _hold_path(workspace: Path, digest: str) -> Path:
+    # A regenerated review gets a different job name. Scope the pause to the actual slice.
+    key = hashlib.sha256(digest.encode()).hexdigest()
+    return ws.private_dir(workspace / ".locks") / ("review-" + key)
+
+
+def hold_review(workspace: Path, digest: str) -> None:
+    """Pause other clients after an uncertain Print plate click. Caller holds .studio-window."""
+    try:
+        marker = _hold_path(workspace, digest)
+        with tempfile.TemporaryDirectory(dir=marker.parent) as folder:
+            tmp = Path(folder) / "hold"
+            tmp.touch(mode=0o600)
+            tmp.replace(marker)
+    except (OSError, ValueError) as exc:
+        # Preserve the original failure and its recovery instructions even on a full disk.
+        logging.getLogger("bambu_mcp.print_dialog").warning("Could not record review pause (%s)", type(exc).__name__)
+
+
+def check_review_hold(workspace: Path, digest: str) -> None:
+    """Do not replay a timed-out click via a new offer, even from another client."""
+    from .studio_ui import PrintDialogBlocked
+    marker = _hold_path(workspace, digest)
+    try:
+        remaining = marker.lstat().st_mtime + REVIEW_HOLD_SECONDS - time.time()
+    except FileNotFoundError:
+        return
+    if remaining > 0:
+        raise PrintDialogBlocked("review_hold", "A recent Print plate click for this slice is unconfirmed. "
+                                 "Check the printer and Studio for a delayed dialog. No new click was made.")
+    marker.unlink(missing_ok=True)
 
 
 def route(status: dict) -> str:

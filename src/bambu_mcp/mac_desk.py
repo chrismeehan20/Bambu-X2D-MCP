@@ -7,7 +7,8 @@ import subprocess
 import tempfile
 import threading
 import time
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -15,9 +16,8 @@ from PIL import Image
 
 from . import mac_permissions, slicer, studio_focus
 from .control import ControlError
-from .studio_ui import BeforeInput, PRESET_TITLE, Target, Window, Word, _document
+from .studio_ui import BeforeInput, PRESET_TITLE, Refused, Target, Window, Word, _document, _job
 
-KEYS = {"print": (5, "command shift"), "escape": (53, "")}
 POINT, SIZE = 1, 2  # AXValueType
 
 
@@ -63,12 +63,14 @@ class MacDesk:
     def __init__(self, serial: str = "", studio_name: str = ""):
         try:
             import ApplicationServices
+            import objc
             from AppKit import NSRunningApplication
             import Quartz
             import Vision
         except ImportError as e:
             raise ControlError(f"A part for controlling Studio is missing ({e.name}). Run setup.sh again.") from e
         self.ax, self.quartz, self.vision = ApplicationServices, Quartz, Vision
+        self._pool = objc.autorelease_pool
         self.running_app = NSRunningApplication
         # health_check can still ask about permissions before a printer is paired.
         self._target = Target(serial, studio_name) if serial else None
@@ -128,7 +130,16 @@ class MacDesk:
 
     def _studio_pids(self) -> list[int]:
         pids = []
-        for running in self.running_app.runningApplicationsWithBundleIdentifier_(slicer.STUDIO_BUNDLE_ID):
+        # Launch Services can briefly return an empty list just after osascript exits
+        # while Studio still owns the same visible window. Never retry a wrong identity.
+        lookup = self.running_app.runningApplicationsWithBundleIdentifier_
+        apps = lookup(slicer.STUDIO_BUNDLE_ID)
+        for wait in (.05, .10, .15):
+            if apps:
+                break
+            time.sleep(wait)
+            apps = lookup(slicer.STUDIO_BUNDLE_ID)
+        for running in apps:
             pid, executable = int(running.processIdentifier()), running.executableURL()
             if (pid <= 0 or running.bundleIdentifier() != slicer.STUDIO_BUNDLE_ID or executable is None
                     or Path(str(executable.path())).resolve() != slicer.BAMBU.resolve()):
@@ -154,6 +165,34 @@ class MacDesk:
                 docs.setdefault(pid, not title or title.startswith("*"))
         return sorted((pid for pid in docs if pid not in modal), key=docs.get)
 
+    def background_job_window(self, pid, job):
+        """Identify an already-printing document without messaging or activating Studio.
+
+        This observation cannot establish menu readiness or authorize any input.
+        """
+        if not isinstance(job, str) or not _job(job) or self._studio_pids().count(pid) != 1:
+            return None
+        try:
+            foreground = studio_focus._front_pid()
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if not foreground or foreground == pid:
+            return None
+        q = self.quartz
+        options = q.kCGWindowListOptionOnScreenOnly | q.kCGWindowListExcludeDesktopElements
+        rows = [r for r in q.CGWindowListCopyWindowInfo(options, q.kCGNullWindowID) or []
+                if r.get("kCGWindowOwnerPID") == pid and r.get("kCGWindowAlpha", 1) > 0]
+        if len(rows) != 1:
+            return None
+        row, = rows
+        title = row.get("kCGWindowName") or ""
+        bounds = row.get("kCGWindowBounds") or {}
+        if (row.get("kCGWindowLayer") != 0 or row.get("kCGWindowNumber", 0) <= 0
+                or min(bounds.get("Width", 0), bounds.get("Height", 0)) <= 0
+                or title.lstrip().startswith("*") or _document(title) != _job(job)):
+            return None
+        return pid, int(row["kCGWindowNumber"]), title
+
     def _app_windows(self, pid, *, deadline):
         app = self.ax.AXUIElementCreateApplication(pid)
         if self._get(app, "AXRole", deadline=deadline) != "AXApplication":
@@ -163,11 +202,74 @@ class MacDesk:
             raise ControlError("Studio's windows couldn't be read.")
         return app, list(windows)
 
+    def _menu_values(self, element, names, end):
+        """Batch a read-only health probe. Never reuse these observations to drive controls."""
+        with getattr(self, "_pool", nullcontext)():
+            for _ in range(2):
+                left = end - time.monotonic()
+                if left <= 0:
+                    break
+                if self.ax.AXUIElementSetMessagingTimeout(element, min(2., left)) != 0:
+                    raise ControlError("Studio's menu timeout could not be set.")
+                try:
+                    error, values = self.ax.AXUIElementCopyMultipleAttributeValues(element, names, 0, None)
+                finally:
+                    self.ax.AXUIElementSetMessagingTimeout(element, 0.)
+                if time.monotonic() >= end:
+                    break
+                if error == -25204:
+                    continue
+                if error or values is None or len(values) != len(names):
+                    raise ControlError("Could not read the Studio menu.")
+                return tuple(values)
+        raise _AXTimeout("Studio's menu did not respond in time.")
+
+    def _menu_snapshot(self, pid, app, end):
+        """Read sibling labels together instead of queuing dozens of sequential AX messages."""
+        def read(element, *keys):
+            return self._menu_values(element, keys, end)
+
+        def labels(element):
+            return read(element, "AXRole", "AXTitle")
+
+        def unique(pool, elements, role, titles):
+            if not 0 < len(elements) <= 100:
+                return None
+            matches = [child for child, (kind, name) in zip(elements, pool.map(labels, elements))
+                       if kind == role and isinstance(name, str) and name in titles]
+            return matches[0] if len(matches) == 1 else None
+
+        role, windows, bar = read(app, "AXRole", "AXWindows", "AXMenuBar")
+        if role != "AXApplication" or not windows:
+            return 0, False
+        count = len(windows)
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            items, = read(bar, "AXChildren")
+            file = unique(pool, items, "AXMenuBarItem", ("File",))
+            if file is None:
+                return count, False
+            menus, = read(file, "AXChildren")
+            if len(menus) != 1:
+                return count, False
+            kind, items = read(menus[0], "AXRole", "AXChildren")
+            if kind != "AXMenu":
+                return count, False
+            command = unique(pool, items, "AXMenuItem", slicer.OPEN_PROJECT_TITLES)
+        if command is None:
+            return count, False
+        role, title, enabled = read(command, "AXRole", "AXTitle", "AXEnabled")
+        # Unsupported attributes can be returned as non-empty AX error objects.
+        found = (role == "AXMenuItem" and title in slicer.OPEN_PROJECT_TITLES and enabled is True
+                 and self._studio_pids().count(pid) == 1 and time.monotonic() < end)
+        return count, found
+
     def open_project_menu(self, pid: int, *, deadline=None) -> tuple[int, bool]:
-        """Inspect one verified process directly when System Events cannot see its windows."""
+        """Inspect one verified process directly, without bringing Studio to the front."""
         end = time.monotonic() + 3 if deadline is None else deadline
         if not self.ax.AXIsProcessTrusted() or self._studio_pids().count(pid) != 1:
             return 0, False
+        if hasattr(self.ax, "AXUIElementCopyMultipleAttributeValues"):
+            return self._menu_snapshot(pid, self.ax.AXUIElementCreateApplication(pid), end)
         app, windows = self._app_windows(pid, deadline=end)
         if not windows:
             return 0, False
@@ -471,18 +573,22 @@ class MacDesk:
         if not self._focused(window):
             raise ControlError("Studio lost focus. Check for other windows or prompts.")
 
+    def open_print_plate(self, window: Window, *, deadline: float) -> Image.Image:
+        from . import studio_toolbar
+        return studio_toolbar.open_plate(self, window, deadline)
+
     def keys(self, window: Window, name: str) -> None:
-        q, (code, extra) = self.quartz, KEYS[name]
-        flags = (q.kCGEventFlagMaskCommand if "command" in extra else 0) | (q.kCGEventFlagMaskShift if "shift" in extra else 0)
-        if name == "print":
-            self._front(window)
+        if name != "escape":
+            raise ControlError("Only Escape is supported for closing a verified dialog.")
+        q = self.quartz
         self._guard(window)
         for down in (True, False):
-            event = q.CGEventCreateKeyboardEvent(None, code, down)
-            q.CGEventSetFlags(event, flags)
+            event = q.CGEventCreateKeyboardEvent(None, 53, down)
+            q.CGEventSetFlags(event, 0)
             q.CGEventPostToPid(window.pid, event)
 
-    def click(self, window: Window, x: float, y: float, *, deadline: float | None = None) -> None:
+    def click(self, window: Window, x: float, y: float, *, deadline: float | None = None,
+              verify_hover=None) -> None:
         """Click one verified control. Studio's custom wx controls ignore PID-only mouse events.
 
         Recheck the topmost window after hover and immediately before posting the pair.
@@ -521,6 +627,12 @@ class MacDesk:
             time.sleep(.08)
             self._guard(window)
             idle()
+            if verify_hover is not None:
+                if self._window_id(window, point) != wid or not at_point():
+                    raise ControlError("Studio's window or the pointer changed during hover.")
+                verify_hover()
+                self._guard(window)
+                idle()
             if self._window_id(window, point) != wid or not at_point():
                 raise ControlError("Studio's window or the pointer changed before the click.")
             # Accessibility reads and the hover delay can outlive a valid approval.
@@ -530,7 +642,7 @@ class MacDesk:
             q.CGEventPost(q.kCGSessionEventTap, events[1])
             q.CGEventPost(q.kCGSessionEventTap, events[2])
         except Exception as exc:
-            if attempted:
+            if attempted or isinstance(exc, Refused):
                 raise
             raise BeforeInput(str(exc)) from exc
         finally:

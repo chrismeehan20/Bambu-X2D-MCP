@@ -5,6 +5,7 @@ and an uncertain result after a possible command have different consequences for
 """
 from __future__ import annotations
 
+import logging
 import math
 import re
 import time
@@ -19,6 +20,7 @@ SEND_TITLE = "Send print job"
 STOP_TITLE = "Cancel print"
 PRESET_TITLE = "Configuration update"
 GREEN = (0, 174, 66)
+_log = logging.getLogger("bambu_mcp.print_dialog")
 
 
 @dataclass(frozen=True)
@@ -70,9 +72,19 @@ class BeforeInput(ControlError):
 class Refused(ControlError):
     """A prompt or mismatch. Never answer an unexpected question for the user."""
 
+    expected_job: str | None = None
+
     def __init__(self, message: str, picture=None):
         super().__init__(message)
         self.picture = picture
+
+
+class PrintDialogBlocked(Refused):
+    """Studio didn't reach a verified Send dialog. No Send was attempted."""
+
+    def __init__(self, reason: str, message: str, picture=None):
+        super().__init__(message, picture)
+        self.reason = reason
 
 
 class PresetQuestion(Refused):
@@ -124,10 +136,11 @@ def _windows(desk, main: Window, dialog: Window | None = None, observed: list[Wi
         other = windows[0]
         if len(windows) == 1 and other.title == PRESET_TITLE:
             raise PresetQuestion(other, _picture(desk, other))
-        raise Refused(f"Studio is showing {other.title!r}. Answer it in Studio, then try again.", _picture(desk, other))
+        raise Refused(f"Studio is showing {other.title!r}. Show this prompt to the user and wait for their decision.",
+                      _picture(desk, other))
 
 
-def _wait_dialog(desk, main: Window, title: str, end: float) -> Window:
+def _wait_dialog(desk, main: Window, title: str, end: float, *, toolbar=None) -> Window:
     while time.monotonic() < end:
         observed = desk.windows()
         windows = [w for w in observed if w.pid == main.pid and _same(w.title, title)]
@@ -136,6 +149,12 @@ def _wait_dialog(desk, main: Window, title: str, end: float) -> Window:
         if dialog is not None:
             return dialog
         desk.pause(0.5)
+    if title == SEND_TITLE:
+        from . import studio_toolbar
+        picture, detail = studio_toolbar.timeout_evidence(desk, main, toolbar)
+        raise PrintDialogBlocked("dialog_timeout",
+                                 "Studio didn't show 'Send print job' in time after one Print plate click. "
+                                 f"Check for a delayed dialog or prompt. Send was not pressed. {detail}", picture)
     raise Refused(f"Studio didn't open {title!r} in time. Check the file and printer in Studio.")
 
 
@@ -269,7 +288,7 @@ def _differences(seen: dict, want: dict) -> list[str]:
 
 
 def _open(desk, title: str, want: dict, end: float) -> tuple[Window, Window]:
-    """The exact, clean sliced file only. Never re-slice it or send repeated shortcuts while Studio is busy."""
+    """Open Print plate once for the exact, clean sliced file. Never re-slice or replay an input."""
     if hasattr(desk, "bind_document"):
         desk.bind_document(title)
     load_end = min(end, time.monotonic() + 35)
@@ -284,8 +303,27 @@ def _open(desk, title: str, want: dict, end: float) -> tuple[Window, Window]:
                     or want.get("document") is not None and want["document"] != main.identity):
                 raise Refused("The Studio window for this job was replaced. Review it again.")
             _windows(desk, main)
-            desk.keys(main, "print")
-            return main, _wait_dialog(desk, main, SEND_TITLE, min(end, time.monotonic() + 20))
+            started = time.monotonic()
+            toolbar = None
+            try:
+                toolbar = desk.open_print_plate(main, deadline=min(end, started + 20))
+                dialog = _wait_dialog(desk, main, SEND_TITLE, min(end, time.monotonic() + 20), toolbar=toolbar)
+            except PrintDialogBlocked as exc:
+                if exc.picture is None:
+                    exc.picture = toolbar
+                _log.info("pid=%s result=%s elapsed=%.1fs toolbar=%s", main.pid, exc.reason,
+                          time.monotonic() - started, exc.picture is not None)
+                raise
+            except Refused:
+                _log.info("pid=%s result=window_changed_or_prompt elapsed=%.1fs", main.pid,
+                          time.monotonic() - started)
+                raise
+            except (ControlError, OSError) as exc:
+                _log.info("pid=%s result=plate_unconfirmed failure=%s", main.pid, type(exc).__name__)
+                raise PrintDialogBlocked("plate_unconfirmed",
+                                         f"Studio's Print plate action could not be verified. {exc}", toolbar) from exc
+            _log.info("pid=%s result=opened elapsed=%.1fs", main.pid, time.monotonic() - started)
+            return main, dialog
         desk.pause(0.5)
     raise Refused("Studio doesn't have the unchanged file open. Check the filename and any prompts in Studio.")
 

@@ -484,6 +484,9 @@ class Desk:
     def words(self, picture):
         return [studio_ui.Word(t, 10, 20 * i, 100, 20 * i + 10) for i, t in enumerate(self.lines)]
 
+    def open_print_plate(self, window, *, deadline):
+        self.keys(window, "print")
+
     def keys(self, window, name):
         self.log.append(name)
         if name == "print":
