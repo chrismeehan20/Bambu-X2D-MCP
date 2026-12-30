@@ -204,7 +204,7 @@ Only the verified English BBL preset layout is supported. Application installers
 
 ### Camera and window checks
 
-Clients sharing one installation take turns reading the camera. A snapshot has a bounded wait and one reconnect if the video stalls. The connector checks permission and pairing again before reconnecting. It never substitutes an earlier frame for a missing live view. If a view is unavailable, close other camera viewers and try `health_check(include_camera=true)`. Use a separate physical check when needed.
+Clients sharing one installation take turns reading the camera. A snapshot has a bounded wait and one reconnect if the video stalls. The connector checks permission and pairing again before reconnecting. It never substitutes an earlier frame for a missing live view. If a view is unavailable, the message says whether the camera sent no video or sent video without a complete picture. Close live view in Bambu Studio and Bambu Handy, then try `health_check(include_camera=true)`. If that doesn't help, try again after the print, because the camera can come back by itself. Restart the printer only if it still sends nothing then. Status can look normal while the camera sends nothing. Use a separate physical check when needed.
 
 The Studio window diagnostic prefers visible documents without blocking dialogs. It limits the time spent on unresponsive windows and can check a menu directly through Accessibility if System Events stalls. Finding the menu this way does not verify Automation permission. If Studio stops responding in the background before a job action, the connector can bring the uniquely identified job window forward once and repeat the window checks. It never retries a click. Diagnostics and preset inspection leave focus alone.
 
