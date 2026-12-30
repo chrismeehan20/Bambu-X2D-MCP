@@ -1835,22 +1835,23 @@ def _hand_to_studio(source: Path, folder: Path, name: str, sliced: bool, revisio
             if ws.digest(target) != expected:
                 target.unlink(missing_ok=True)
                 raise RuntimeError("The file changed on the way to Studio. Review it again.")
-        status, detail = slicer.open_in_studio(target)
+        try:
+            status, detail = slicer.open_in_studio(target)
+        except studio_ui.PresetQuestion as question:
+            return {"status": "needs_answer", "file": str(target), "revision": revision,
+                    "message": str(question), "preset_review": {"process_id": question.pid},
+                    "preflight": "Separate check required. This action only opens a review copy."}
     messages = {
         "opened": "Studio was asked to open the file. Verify the filename and review the plate.",
         "loaded": "Loaded the review copy. Verify the revision, plate, materials and nozzle assignments.",
-        "second_window": "Opened in a second Studio window, next to the one that was already open. Reason:",
-        "requested": "Studio was asked to open the file, but that couldn't be confirmed. Look for this revision in Studio's title. "
-                     "If it isn't there, open the file by hand. Reason:",
         "needs_answer": "Studio was given the file and is asking the user something. Answer it in Studio, then check that the title "
                         "shows this revision:",
-        "blocked": "Studio could not accept this file. Open it by hand.",
-        "revealed": "Selected the file in Finder. Open it manually in Studio for review.",
+        "blocked": "Studio could not verify this preview. Check the existing window before retrying.",
     }
     if status not in messages:
         status = "blocked"
     msg = messages[status] + (" " + detail if detail else "")
-    if status == "needs_answer" and studio_ui.PRESET_TITLE in detail:
+    if status in ("needs_answer", "blocked") and studio_ui.PRESET_TITLE in detail:
         msg = "Inspect the configuration update with studio_preset_update. Ask the user to choose Install or Cancel."
     return {"status": status, "file": str(target), "revision": revision, "message": msg,
             "preflight": "Separate check required. This action only opens a review copy."}
@@ -2590,7 +2591,7 @@ def _studio_preview(source: Path, target: Path, expected: str) -> str:
 def _interrupted_review(review, pending, status, instances, desk):
     """Find a recently opened, still unoffered copy after a modal interrupted Studio setup.
 
-    Only a launch with this exact path and the freshly regenerated archive is eligible.
+    Only a verified preview with this exact workspace path and regenerated archive is eligible.
     Once the user has been shown an offer its document is never recycled.
     """
     matches = []
@@ -2652,16 +2653,24 @@ def _offer_print(project: str, plate: int, slots: dict[int, str], options: dict[
         desk = _desk()
         with _studio_interaction(desk):
             _same_target(binding)
-            interrupted = (_interrupted_review(review, pending, status, slicer.studio_gui_instances(), desk)
+            from . import studio_session
+            interrupted = (_interrupted_review(review, pending, status, studio_session.resume_candidates(review), desk)
                            if hasattr(desk, "shows_document") else None)
             if interrupted:
                 review.unlink()
                 pending["studio_pid"], pending["job"], review = interrupted
             else:
                 opened, detail = slicer.open_in_studio(review)
-                if opened not in ("opened", "loaded", "second_window", "requested"):
+                if opened not in ("opened", "loaded"):
                     raise control.ControlError(f"Studio couldn't open the file. {detail}")
+            if hasattr(desk, "verify_preview"):
+                pending["studio_pid"] = desk.verify_preview(review, pending.get("studio_pid"), pending["preview_sha256"])
+                pending["managed"] = True
             picture, window = studio_ui.rehearse(desk, pending["job"], _wanted(pending))
+            if pending.get("managed"):
+                if window.pid != pending["studio_pid"]:
+                    raise control.ControlError("Studio changed during review.")
+                studio_session.verify_copy(review, window.pid, pending["preview_sha256"])
             if review.is_symlink() or ws.slice_digest(review) != pending["preview_sha256"]:
                 raise control.ControlError("Studio's preview file changed during review.")
             review.with_suffix(".offered").touch(mode=0o600, exist_ok=False)
@@ -2766,6 +2775,9 @@ def _send_print(project: str, plate: int, code: str, slots: dict[int, str], opti
     def before_send():
         nonlocal armed
         verify_file(source)
+        if pending.get("managed"):
+            from . import studio_session
+            studio_session.verify_copy(source, pending["studio_pid"], pending["preview_sha256"])
         if ws.current_slice(folder, plate) != artifact:
             raise ValueError("The project changed since confirmation. Check again.")
         if not direct and not connection.enabled(_config(), "allow_gui"):
@@ -2789,6 +2801,8 @@ def _send_print(project: str, plate: int, code: str, slots: dict[int, str], opti
         else:
             desk = _desk()
             with _studio_interaction(desk):
+                if pending.get("managed"):
+                    desk.verify_preview(source, pending["studio_pid"], pending["preview_sha256"])
                 studio_ui.send(desk, pending["job"], {**_wanted(pending), "before_send": before_send})
     except control.Unconfirmed as exc:
         return pending, exc  # after a click or publish, never claim that nothing happened

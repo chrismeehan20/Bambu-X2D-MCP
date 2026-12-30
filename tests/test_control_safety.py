@@ -201,6 +201,46 @@ def test_studio_requires_same_review_copy(api, printer, quick, monkeypatch):
     assert not [x for x in desk.log if isinstance(x, tuple)] and not printer.sent
 
 
+@pytest.mark.parametrize("changed_during", ["review", "send"])
+def test_studio_rechecks_staged_copy_before_offer_and_dispatch(api, printer, quick, monkeypatch, tmp_path, changed_during):
+    from bambu_mcp import mac_desk, studio_session
+
+    staged = tmp_path / "staged.gcode.3mf"
+    checks, dialogs = [], []
+    keys = Desk.keys
+
+    def open_dialog(desk, window, name):
+        keys(desk, window, name)
+        if name == "print":
+            dialogs.append(desk)
+            if len(dialogs) == (1 if changed_during == "review" else 2):
+                staged.write_bytes(b"changed while Studio had the dialog open")
+
+    def verify(source, pid, digest, *, inspect=False):
+        if not checks:
+            shutil.copyfile(source, staged)
+        assert api.ws.slice_digest(source) == digest
+        checks.append((pid, inspect, len(dialogs)))
+        if api.ws.slice_digest(staged) != digest:
+            raise control.ControlError("staged preview changed")
+        return 7
+
+    monkeypatch.setattr(Desk, "keys", open_dialog)
+    monkeypatch.setattr(Desk, "verify_preview", mac_desk.MacDesk.verify_preview, raising=False)
+    monkeypatch.setattr(studio_session, "verify_copy", verify)
+    monkeypatch.setattr(api.print_guard.Dispatch, "begin", lambda *_: pytest.fail("dispatch armed before validation"))
+    with pytest.raises(ToolError, match="staged preview changed"):
+        _, _, code = studio_offer(api, printer, monkeypatch)
+        assert changed_during == "send"
+        api.start_print("Sample", confirm=code)
+    expected = [(None, True, 0), (7, False, 1)]
+    if changed_during == "send":
+        expected.extend([(7, True, 1), (7, False, 2)])
+    assert checks == expected and not api._pending
+    assert not any(isinstance(item, tuple) for desk in dialogs for item in desk.log)
+    assert not printer.files and not printer.sent
+
+
 def test_studio_question_after_send_is_uncertain(api, printer, quick, monkeypatch):
     desk, _, code = studio_offer(api, printer, monkeypatch)
     desk.after_click = [studio_ui.Window(7, "Warning", 0, 0, 300, 200)]

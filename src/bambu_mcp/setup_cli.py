@@ -4,6 +4,7 @@ Everything here needs a person at a terminal. Without one it only runs the check
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -128,6 +129,45 @@ def _matches(entry: object, command: list[str]) -> bool:
     return isinstance(entry, dict) and entry.get("command") == command[0] and entry.get("args", []) == command[1:]
 
 
+def _upgrade_identity() -> tuple[dict | None, bytes | None]:
+    """Verify the registered app without compiling or launching it. Allow Python and CLI-only installations."""
+    data = _claude_settings(CLAUDE_CONFIG)
+    if data is None:
+        raise mac_app.BuildError("Could not verify the Claude Desktop settings.")
+    servers = data.get("mcpServers", {})
+    if NAME not in servers:
+        return None, None
+    entry = servers[NAME]
+    if _matches(entry, COMMAND):
+        return entry, None
+    # existing() verifies the bundle signature, icon, stamp, executable and checkout paths.
+    command = mac_app.command(mac_app.existing(HOME))
+    if not _matches(entry, command):
+        raise mac_app.BuildError("Claude Desktop points to a different launcher or installation.")
+    with Path(command[0]).open("rb") as executable:
+        return entry, hashlib.file_digest(executable, "sha256").digest()
+
+
+def upgrade() -> int:
+    """Sync dependencies in place without pairing, replacing a launcher or changing client settings."""
+    try:
+        before = _upgrade_identity()
+        print("Updating the connector in place...", flush=True)
+        subprocess.run(["uv", "sync", "--frozen", "--no-dev", "--quiet"], cwd=HOME, check=True,
+                       stdin=subprocess.DEVNULL, env={**os.environ, "UV_PROJECT_ENVIRONMENT": str(HOME / ".venv")})
+        if _upgrade_identity() != before:
+            raise mac_app.BuildError("The launcher or Claude Desktop registration changed during the upgrade.")
+    except (OSError, subprocess.SubprocessError, mac_app.BuildError) as exc:
+        print(f"Upgrade stopped. {exc}", file=sys.stderr)
+        print("Check the installation directory and registration. Run bash setup.sh for interactive setup. "
+              "A different launcher may require new macOS permissions.", file=sys.stderr)
+        return EXIT["fail"]
+    if before[1] is not None:
+        print("Verified the same signed Claude Desktop launcher before and after the upgrade.")
+    print(f"X2D connector {connection.version()} updated. Restart your clients and run health_check in each.")
+    return EXIT["ok"]
+
+
 def add_to_claude_app(path: Path, offer_launcher: bool = False) -> bool:
     """Only Claude Desktop uses the named launcher. Keep each client's command independent."""
     data = _claude_settings(path)
@@ -141,6 +181,13 @@ def add_to_claude_app(path: Path, offer_launcher: bool = False) -> bool:
     if existing is not None and (not isinstance(existing, dict) or "command" not in existing):
         print("Unrecognized Claude Desktop entry. It was left unchanged.")
         return False
+    if offer_launcher and existing is not None and existing.get("command") != COMMAND[0]:
+        try:
+            if _matches(existing, mac_app.command(mac_app.existing(HOME))):
+                print(f"Claude Desktop already added. Keeping the verified {mac_app.NAME} launcher.")
+                return True
+        except mac_app.BuildError:
+            pass  # Only interactive setup can offer another launcher, with separate replacement approval.
     command, label = COMMAND, "Python"
     if offer_launcher and _ask(f'Use "{mac_app.NAME}" for Claude Desktop so macOS can list it by name? '
                                "Switching launchers requires new permissions.", True):

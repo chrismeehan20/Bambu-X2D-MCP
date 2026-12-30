@@ -1,9 +1,10 @@
-"""Custom G-code approval, files that hold only a finished slice, and handing files to Studio. The Mac's `open` and
-`osascript` are stand-ins; the last part uses real Studio on the command line."""
+"""Custom G-code approval, files that hold only a finished slice, and handing files to Studio.
+Window tests use a simulated Mac. The last part uses real Studio on the command line."""
 import json
 import re
-import subprocess
+import time
 import zipfile
+from dataclasses import replace
 from types import SimpleNamespace
 from xml.etree import ElementTree as ET
 
@@ -11,8 +12,9 @@ import pytest
 
 from bambu_mcp import confirm
 from bambu_mcp import layer_gcode as lg
-from bambu_mcp import slicer
+from bambu_mcp import slicer, studio_session as session, studio_window
 from bambu_mcp import threemf as mf
+from bambu_mcp.control import ControlError
 from test_everyday_projects import CUSTOM, PAUSE, add, events
 from test_x2d_regressions import api, checked, idle_status, make_project
 from test_x2d_studio_regressions import PETG, PLA, create, studio
@@ -102,72 +104,238 @@ def test_temperatures_come_from_the_toolpath(tmp_path):
 # ---------------------------------------------------------------- opening files in Studio
 @pytest.fixture
 def mac(monkeypatch, tmp_path):
-    """One Studio window is open. `answer` is what the script reports; `opens` says which requests start another one."""
-    state = SimpleNamespace(answer="loaded:x", front="0", opens=[["-a"]], windows=[(100, None)], calls=[], single=False)
+    """Keep a personal window open while process arguments and visible preview titles evolve independently."""
+    root = tmp_path / "state"
+    root.mkdir(mode=0o700)
+    state = SimpleNamespace(windows=[(100, None)], previews={}, launches=[], loads=[], single=False,
+                            launch_as="{file}", load_answer=None, birth=time.time(), sources=[],
+                            closes=[], confirm_close=None, real_root=session._root)
 
-    def run(cmd, **kw):
-        state.calls.append(cmd[:-2] if cmd[0] == "open" and cmd[1] != "-R" else cmd[:2])
-        if cmd[0] == "open" and cmd[1] != "-R":
-            if cmd[1:-2] in state.opens:
-                state.windows.append((200 + len(state.windows), cmd[-1]))
-            return SimpleNamespace(returncode=0)
-        if cmd[0] == "osascript":
-            if state.front is None and cmd[1] == "-e":
-                raise subprocess.TimeoutExpired(cmd, 10)
-            return SimpleNamespace(returncode=0, stdout=state.front if cmd[1] == "-e" else state.answer, stderr="")
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
+    def open_review(code="ABCDEF", project="P", suffix=".gcode.3mf"):
+        review = tmp_path / "projects" / project / "review"
+        review.mkdir(parents=True, exist_ok=True)
+        path = review / f"{code}-Knob{suffix}"
+        path.write_bytes(code.encode())
+        state.sources.append(path)
+        return slicer.open_in_studio(path)
 
-    monkeypatch.setattr(slicer.subprocess, "run", run)
-    monkeypatch.setattr(slicer.time, "sleep", lambda _: None)
+    def launch(path):
+        state.launches.append(path)
+        if isinstance(state.launch_as, OSError):
+            raise state.launch_as
+        pid = 199 + len(state.launches)
+        state.windows.append((pid, state.launch_as and state.launch_as.format(file=path)))
+
+    def wait(pid, path):
+        assert pid != 100
+        window = studio_window.StudioWindow(path.stem, False, False, None, 100 + pid)
+        state.previews[pid] = window
+        return window
+
+    def load(pid, path, expected_title):
+        assert pid != 100 and expected_title == state.previews[pid].title
+        state.loads.append((pid, path, expected_title))
+        return state.load_answer or "loaded:" + path.stem
+
+    def close(pid, expected):
+        if state.confirm_close is None:
+            pytest.fail("unexpected window close")
+        assert pid != 100 and expected == state.previews[pid]
+        state.closes.append(pid)
+        if state.confirm_close:
+            state.windows[:] = [(p, f) for p, f in state.windows if p != pid]
+            del state.previews[pid]
+
+    monkeypatch.setattr(session, "_root", lambda path: root)
+    monkeypatch.setattr(session, "_birth", lambda pid: state.birth)
+    monkeypatch.setattr(session, "_gone", lambda pid: pid not in dict(state.windows))
+    monkeypatch.setattr(session, "_pause", lambda: None)
+    monkeypatch.setattr(session, "_launch", launch)
+    monkeypatch.setattr(session, "_wait", wait)
+    monkeypatch.setattr(session, "_inspect", lambda pid: state.previews[pid])
+    monkeypatch.setattr(session, "_load", load)
+    monkeypatch.setattr(studio_window, "close_window", close)
     monkeypatch.setattr(slicer, "studio_gui_instances", lambda: list(state.windows))
     monkeypatch.setattr(slicer, "_reuses_one_window", lambda: state.single)
-    state.open = lambda: slicer.open_in_studio(tmp_path / "Knob.gcode.3mf")
+    state.open = open_review
     return state
 
 
-def test_the_open_window_is_reused_when_possible(mac):
-    assert mac.open() == ("loaded", "x") and len(mac.windows) == 1
+def test_only_the_connector_window_is_reused(mac):
+    assert mac.open()[0] == "opened"
+    assert mac.windows == [(100, None), (200, str(mac.launches[0]))] and not mac.loads
+    # Opening another review changes the title, but the OS still reports the original launch argument.
+    assert mac.open("GHJKLM")[0] == "loaded"
+    assert mac.open("STUVWX")[0] == "loaded"
+    assert len(mac.launches) == 1 and mac.windows[0] == (100, None)
+    assert [(pid, title) for pid, _, title in mac.loads] == [
+        (200, mac.launches[0].stem), (200, mac.loads[0][1].stem)]
+
+
+def test_projects_in_one_workspace_share_one_preview(mac, monkeypatch, tmp_path):
+    # Exercise the actual workspace key in a private test home.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(session, "_root", mac.real_root)
+    assert mac.open()[0] == "opened"
+    first, = mac.launches
+    assert first.is_relative_to(tmp_path / "Library") and first.read_bytes() == b"ABCDEF"
+    assert mac.open("GHJKLM", project="Another")[0] == "loaded"
+    assert len(mac.launches) == 1 and mac.loads[0][0] == 200 and not mac.closes
+    assert session.resume_candidates(mac.sources[0]) == [(200, str(mac.sources[1]))]
+    assert not first.exists() and mac.loads[0][1].read_bytes() == b"GHJKLM"
+    assert [source.read_bytes() for source in mac.sources] == [b"ABCDEF", b"GHJKLM"]
+
+
+DISABLED_MENU = "blocked:The Open Project menu is disabled"
+
+
+def test_disabled_menu_replaces_only_the_verified_slice_preview(mac):
+    assert mac.open()[0] == "opened"
+    mac.load_answer = DISABLED_MENU
+    mac.confirm_close = True
+    assert mac.open("GHJKLM")[0] == "opened"
+    assert mac.closes == [200] and len(mac.launches) == 2
+    assert mac.windows == [(100, None), (201, str(mac.launches[1]))]
+    assert not mac.launches[0].exists() and mac.launches[1].read_bytes() == b"GHJKLM"
+    assert mac.sources[0].read_bytes() == b"ABCDEF"
+
+
+@pytest.mark.parametrize("case", ["editable", "single", "uncertain"])
+def test_disabled_menu_leaves_unverified_or_unreplaceable_previews_alone(mac, case):
+    assert mac.open(suffix=".3mf" if case == "editable" else ".gcode.3mf")[0] == "opened"
+    mac.single = case == "single"
+    mac.load_answer = "error:The Open Project menu is disabled" if case == "uncertain" else DISABLED_MENU
+    assert mac.open("GHJKLM")[0] == "blocked"
+    assert len(mac.launches) == 1 and not mac.closes and mac.launches[0].is_file()
+
+
+def test_unconfirmed_close_prevents_replacement_and_duplicate_close(mac):
+    assert mac.open()[0] == "opened"
+    mac.load_answer = DISABLED_MENU
+    mac.confirm_close = False
+    assert mac.open("GHJKLM")[0] == "blocked"
+    assert mac.open("STUVWX")[0] == "blocked"
+    assert mac.closes == [200] and len(mac.launches) == len(mac.loads) == 1
+    assert mac.windows == [(100, None), (200, str(mac.launches[0]))]
+
+
+def test_missing_process_listing_alone_does_not_confirm_a_close(mac, monkeypatch):
+    assert mac.open()[0] == "opened"
+    mac.load_answer = DISABLED_MENU
+    mac.confirm_close = True
+    monkeypatch.setattr(session, "_gone", lambda pid: False)
+    assert mac.open("GHJKLM")[0] == "blocked"
+    assert mac.open("STUVWX")[0] == "blocked"
+    assert mac.closes == [200] and len(mac.launches) == 1 and mac.launches[0].exists()
+
+
+def test_an_older_process_cannot_be_claimed_by_matching_its_argument(mac):
+    mac.birth -= 120
+    assert mac.open()[0] == "blocked"
+    assert len(mac.launches) == 1 and not mac.loads and not mac.previews
+
+
+def test_process_identity_is_rechecked_before_cleanup(mac, monkeypatch):
+    assert mac.open()[0] == "opened"
+
+    def load(pid, path, expected_title):
+        mac.birth += 1
+        return DISABLED_MENU
+
+    monkeypatch.setattr(session, "_load", load)
+    assert mac.open("GHJKLM")[0] == "blocked"
+    assert len(mac.launches) == 1 and not mac.closes and mac.launches[0].is_file()
+
+
+@pytest.mark.parametrize("case", ["modified", "blocked", "window_id", "title", "document", "pid", "argument"])
+def test_changed_identity_prevents_loading_or_closing(mac, case):
+    assert mac.open()[0] == "opened"
+    if case == "pid":
+        mac.birth += 1  # Another process has recycled the original PID and arguments.
+    elif case == "argument":
+        mac.windows[1] = (200, "/personal.3mf")
+    else:
+        changes = dict(modified=True, blocked=True, window_id=999, title="Personal", document=mac.sources[0])
+        mac.previews[200] = replace(mac.previews[200], **{case: changes[case]})
+    mac.load_answer = DISABLED_MENU
+    assert mac.open("GHJKLM")[0] == "blocked"
+    assert len(mac.launches) == 1 and not mac.loads and not mac.closes
+
+
+@pytest.mark.parametrize("case", ["tamper", "symlink", "linked_folder"])
+def test_changed_staging_file_blocks_send_reuse_and_cleanup(mac, tmp_path, case):
+    assert mac.open()[0] == "opened"
+    staged, = mac.launches
+    source, = mac.sources
+    digest = session.ws.digest(source)
+    session.verify_copy(source, 200, digest)
+    if case == "tamper":
+        staged.write_bytes(b"edited")
+    elif case == "symlink":
+        staged.unlink()
+        staged.symlink_to(source)  # Same bytes, different file.
+    else:
+        moved = tmp_path / "moved"
+        staged.parent.rename(moved)
+        staged.parent.symlink_to(moved, target_is_directory=True)
+    with pytest.raises(ControlError):
+        session.verify_copy(source, 200, digest)
+    mac.load_answer = DISABLED_MENU
+    assert mac.open("GHJKLM")[0] == "blocked"
+    assert not mac.loads and not mac.closes and len(mac.launches) == 1
+    assert source.read_bytes() == b"ABCDEF" and staged.exists()
 
 
 @pytest.mark.parametrize("answer", ["blocked:The project open in Studio has unsaved changes", "blocked:Studio is asking about Update",
-                                    "error: the Open dialog never appeared", "surprise"])
-def test_otherwise_the_file_gets_a_second_window(mac, answer):
-    mac.answer = answer
-    status, why = mac.open()
-    assert status == "second_window" and len(mac.windows) == 2 and ["open", "-R"] not in mac.calls
-    assert not why.startswith(("error", " "))
+                                    "error: the Open dialog never appeared", "error: macOS denied access", "surprise"])
+def test_failed_load_does_not_open_another_window(mac, answer):
+    assert mac.open()[0] == "opened"
+    mac.load_answer = answer
+    assert mac.open("GHJKLM")[0] == "blocked"
+    assert len(mac.launches) == len(mac.loads) == 1 and len(mac.windows) == 2
 
 
-def test_a_permission_prompt_does_not_stop_it(mac):
-    mac.front = None
-    status, why = mac.open()
-    assert status == "second_window" and "macOS is asking" in why
+def test_single_instance_mode_preserves_the_personal_window(mac):
+    mac.single = True
+    assert mac.open()[0] == "blocked"
+    assert mac.windows == [(100, None)] and not mac.launches and not mac.loads
 
 
-def test_the_last_resorts(mac):
-    mac.answer, mac.opens = "error: x", [["-n", "-a"]]
-    assert mac.open()[0] == "second_window"
-    mac.opens, mac.windows = [], [(100, None)]
-    assert mac.open()[0] == "revealed"
-    mac.single = True  # Studio's own preference: everything goes to the one window, and nothing shows whether it did
-    assert mac.open()[0] == "requested"
+def test_studio_launch_failure_does_not_retry(mac):
+    mac.windows.clear()
+    mac.launch_as = OSError("could not start Studio")
+    assert mac.open()[0] == "blocked"
+    assert len(mac.launches) == 1 and not mac.windows and not mac.loads
 
 
-def test_studio_that_cannot_start_shows_the_file(mac, monkeypatch):
-    mac.windows, real = [], slicer.subprocess.run
+def test_retry_after_an_unconfirmed_open_waits_for_the_original_preview(mac):
+    mac.launch_as = None
+    assert mac.open()[0] == "blocked"
+    assert mac.open("GHJKLM")[0] == "blocked"
+    assert len(mac.launches) == 1 and not mac.loads
 
-    def run(cmd, **kw):
-        if cmd[:2] == ["open", "-a"]:
-            raise subprocess.CalledProcessError(1, cmd)
-        return real(cmd, **kw)
 
-    monkeypatch.setattr(slicer.subprocess, "run", run)
-    assert mac.open()[0] == "revealed" and ["open", "-R"] in mac.calls
+def test_unconfirmed_load_requires_the_new_title_before_reuse(mac):
+    assert mac.open()[0] == "opened"
+    mac.load_answer = "error: timed out"
+    assert mac.open("GHJKLM")[0] == "blocked"
+    mac.load_answer = None
+    assert mac.open("STUVWX")[0] == "blocked"
+    assert len(mac.loads) == len(mac.launches) == 1
+    # The delayed request finally completes in exactly the original window.
+    delayed = mac.loads[0][1]
+    mac.previews[200] = replace(mac.previews[200], title=delayed.stem)
+    assert mac.open("YZABCD")[0] == "loaded"
+    assert len(mac.loads) == 2 and mac.loads[1][2] == delayed.stem
+    assert len(mac.launches) == 1 and not mac.closes
 
 
 def test_a_question_about_the_file_is_left_to_the_user(mac):
-    mac.answer = "needs_answer:Save changes?"
-    assert mac.open() == ("needs_answer", "Save changes?") and len(mac.windows) == 1
+    assert mac.open()[0] == "opened"
+    mac.load_answer = "needs_answer:Save changes?"
+    status, detail = mac.open("GHJKLM")
+    assert status == "needs_answer" and "Save changes?" in detail
+    assert len(mac.launches) == len(mac.loads) == 1
 
 
 # ---------------------------------------------------------------- with real Studio
@@ -235,3 +403,47 @@ def test_approved_commands_reach_the_toolpath_line_by_line(studio, models, tmp_p
     with zipfile.ZipFile(studio.slice("Hot")["file"]) as z:
         toolpath = z.read("Metadata/plate_1.gcode").decode()
     assert len(re.findall(r"^M106 P2 S99\nM104 S221$", toolpath, re.M)) == 1 and "warmer" not in toolpath
+
+
+def test_studio_exits_at_startup_and_immediate_retry_does_not_launch_again(mac, monkeypatch):
+    """A failed launch must never be interpreted as permission to retry in another window."""
+    def exited(pid, target):
+        mac.windows[:] = [row for row in mac.windows if row[0] != pid]
+        raise ControlError("Studio exited during startup.")
+
+    monkeypatch.setattr(session, "_wait", exited)
+    assert mac.open()[0] == "blocked"
+    decision, message = mac.open("GHJKLM")
+    assert decision == "blocked" and "90 seconds" in message
+    assert len(mac.launches) == 1 and mac.windows == [(100, None)] and not mac.loads and not mac.closes
+
+
+def test_wait_for_title_before_accessibility(monkeypatch, tmp_path):
+    target = tmp_path / "ABCDEF-Knob.gcode.3mf"
+    calls = []
+    rows = iter([[], [{"kCGWindowOwnerPID": 7, "kCGWindowName": "Untitled"},
+                      {"kCGWindowOwnerPID": 9, "kCGWindowName": target.name}],
+                 [{"kCGWindowOwnerPID": 7, "kCGWindowName": target.stem}]])
+    monkeypatch.setattr(session, "_visible", lambda: next(rows))
+    monkeypatch.setattr(session, "_gone", lambda pid: False)
+    monkeypatch.setattr(session, "_pause", lambda: calls.append("pause"))
+    monkeypatch.setattr(session, "_inspect", lambda pid: calls.append(pid))
+    session._wait(7, target)
+    assert calls == ["pause", "pause", 7]
+
+
+def test_crash_while_waiting_stops_before_ax(monkeypatch, tmp_path):
+    monkeypatch.setattr(session, "_gone", lambda pid: True)
+    monkeypatch.setattr(session, "_visible", lambda: pytest.fail("unexpected read"))
+    monkeypatch.setattr(session, "_inspect", lambda pid: pytest.fail("unexpected AX read"))
+    with pytest.raises(ControlError, match="exited during startup"):
+        session._wait(7, tmp_path / "ABCDEF-Knob.gcode.3mf")
+
+
+def test_visible_preset_question_is_routed_to_its_own_pid(monkeypatch, tmp_path):
+    monkeypatch.setattr(session, "_gone", lambda pid: False)
+    monkeypatch.setattr(session, "_visible", lambda: [{"kCGWindowOwnerPID": 12,
+                                                     "kCGWindowName": session.studio_ui.PRESET_TITLE}])
+    with pytest.raises(session.studio_ui.PresetQuestion) as exc:
+        session._wait(12, tmp_path / "ABCDEF-Knob.gcode.3mf")
+    assert exc.value.pid == 12

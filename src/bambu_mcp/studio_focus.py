@@ -5,6 +5,7 @@ import re
 import subprocess
 import sys
 from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -14,6 +15,18 @@ from typing import Callable
 class _Focus:
     studio_pid: int | None = None
     can_wake: Callable[[], bool] | None = None
+
+
+_interaction: ContextVar[_Focus | None] = ContextVar("studio_interaction", default=None)
+
+
+def track_preview(pid: int, *, waking: bool = False) -> bool:
+    """Track an owned preview even if its load is interrupted before print rehearsal."""
+    focus = _interaction.get()
+    if focus is None:  # An explicit request to view a document keeps Studio in front.
+        return True
+    focus.studio_pid = pid
+    return not waking or bool(focus.can_wake and focus.can_wake())
 
 
 def _mac():
@@ -105,9 +118,11 @@ def return_to_previous_app():
     if sys.platform == "darwin":
         with suppress(Exception):
             restore = _capture(focus)
+    token = _interaction.set(focus)
     try:
         yield focus
     finally:
+        _interaction.reset(token)
         if restore is not None:
             with suppress(Exception):
                 restore()

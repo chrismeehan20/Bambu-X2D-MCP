@@ -375,7 +375,10 @@ def thumbnail(sliced: Path, plate: int) -> bytes:
 
 def studio_gui_instances() -> list[tuple[int, str | None]]:
     """Open Bambu Studio windows (not our headless slicing runs): (pid, file it was started with or None)."""
-    out = subprocess.run(["ps", "-axww", "-o", "pid=,command="], capture_output=True, text=True, timeout=2).stdout
+    out = subprocess.run(["ps", "-axww", "-o", "pid=,command="], capture_output=True, text=True,
+                         timeout=2, check=True).stdout
+    if not out.strip():
+        raise OSError("Could not check running applications.")
     found: list[tuple[int, str | None]] = []
     for line in out.splitlines():
         pid, _, cmd = line.strip().partition(" ")
@@ -433,71 +436,67 @@ end openItem
 '''
 
 _LOAD_SCRIPT = _OPEN_MENU + r'''
--- "" = clear | "open_panel" = our file chooser | "modal:<title>" = a prompt that holds the app
--- A dialog the user can leave open (not AXMain) is NOT treated as blocking; the File menu decides that.
-on dialogState(p)
+-- System Events resolves a returned window specifier by name, sometimes in
+-- another Studio process. Keep only indices, always relative to the PID.
+-- The third item distinguishes a standalone panel from an attached sheet.
+on openChooser(p)
   tell application "System Events"
-    repeat with w in (windows of p)
-      set nm to ""
-      try
-        set nm to name of w
-      end try
-      set sr to ""
-      try
-        set sr to subrole of w
-      end try
-      set isDlg to my isDialogRole(sr)
-      -- our own chooser, checked BEFORE its sheets: its "Go to the folder" sheet is not a user prompt
-      if isDlg and nm is "Open" then return "open_panel"
-      try
-        if (count of sheets of w) > 0 then
-          set sn to ""
-          try
-            set sn to name of item 1 of (sheets of w)
-          end try
-          if sn is "" then set sn to "a prompt on " & nm
-          return "modal:" & sn
+    set foundPanel to {"", 0, 0}
+    repeat with i from 1 to (count windows of p)
+      set w to a reference to window i of p
+      set nm to name of w
+      if my isDialogRole(subrole of w) then
+        if nm is "Open" then
+          if item 1 of foundPanel is not "" then return {"modal:multiple Open dialogs", 0, 0}
+          set foundPanel to {"open_panel", i as integer, 0}
+        else if (value of attribute "AXMain" of w) or (count of sheets of w) > 0 then
+          if nm is missing value or nm is "" then set nm to "an unnamed dialog"
+          return {"modal:" & nm, 0, 0}
         end if
-      end try
-      if isDlg then
-        set isMain to false
-        try
-          set isMain to (value of attribute "AXMain" of w) as boolean
-        end try
-        if isMain then
-          if nm is "" then set nm to "an unnamed dialog"
-          return "modal:" & nm
+      else if (count sheets of w) > 0 then
+        if (count sheets of w) is not 1 then return {"modal:multiple sheets", 0, 0}
+        set sn to name of sheet 1 of w
+        if sn is not "Open" or (role of sheet 1 of w) is not "AXSheet" then
+          if sn is missing value or sn is "" then set sn to "a prompt on Studio"
+          return {"modal:" & sn, 0, 0}
         end if
+        if item 1 of foundPanel is not "" then return {"modal:multiple Open dialogs", 0, 0}
+        set foundPanel to {"open_panel", i as integer, 1}
       end if
     end repeat
+    return foundPanel
   end tell
-  return ""
+end openChooser
+
+on dialogState(p)
+  return item 1 of my openChooser(p)
 end dialogState
 
--- Title of the biggest ordinary window: Studio names it after the loaded project.
+-- Require the same single standard document as the native ownership check.
 on mainTitle(p)
   tell application "System Events"
-    set best to ""
-    set bestArea to -1
-    repeat with w in (windows of p)
-      set sr to ""
-      try
-        set sr to subrole of w
-      end try
-      if not (my isDialogRole(sr)) then
-        try
-          set sz to size of w
-          set a to (item 1 of sz) * (item 2 of sz)
-          if a > bestArea then
-            set bestArea to a
-            set best to name of w
-          end if
-        end try
+    set documentTitle to missing value
+    repeat with i from 1 to (count windows of p)
+      set w to a reference to window i of p
+      if (subrole of w) is "AXStandardWindow" then
+        if documentTitle is not missing value then return ""
+        set documentTitle to value of attribute "AXTitle" of w
+        if documentTitle is missing value or documentTitle is "" then return ""
       end if
     end repeat
-    return best
+    if documentTitle is missing value then return ""
+    return documentTitle
   end tell
 end mainTitle
+
+on sameDocument(p, thePid, oldTitle)
+  tell application "System Events"
+    if (unix id of p) is not thePid then return false
+    considering case, punctuation and white space
+      return oldTitle is not "" and oldTitle does not start with "*" and (my mainTitle(p)) is oldTitle
+    end considering
+  end tell
+end sameDocument
 
 -- Studio puts "* " before the name while a project has unsaved changes.
 on plainTitle(t)
@@ -507,71 +506,58 @@ end plainTitle
 
 on isLoaded(t, want)
   set t to my plainTitle(t)
-  return (t is want) or (t starts with (want & " - ")) or (t starts with (want & ".3mf"))
+  considering case, punctuation and white space
+    repeat with candidate in {want, want & ".3mf"}
+      set docName to contents of candidate
+      if t is docName or t starts with (docName & " - BambuStudio") or t starts with (docName & " - Bambu Studio") then return true
+    end repeat
+  end considering
+  return false
 end isLoaded
 
--- Use the same dialog roles for inspection, path entry and cleanup.
-on openChooser(p)
-  tell application "System Events"
-    set foundChooser to missing value
-    repeat with w in (windows of p whose name is "Open")
-      if my isDialogRole(subrole of w) then
-        if foundChooser is not missing value then return missing value
-        set foundChooser to contents of w
-      end if
-    end repeat
-    return foundChooser
-  end tell
-end openChooser
-
--- Closes the file chooser this script opened, so a failed attempt never leaves Studio looking frozen.
--- Only ever called after this script opened it, and only touches a dialog named "Open".
+-- An existing chooser always blocks the request. Only a panel observed
+-- after our own menu action can be cancelled, once, while it is still ours.
+property openedPanel : missing value
 on closeOurChooser(p)
   tell application "System Events"
-    repeat 3 times
-      if (my dialogState(p)) is not "open_panel" then return
-      try
-        set c to my openChooser(p)
-        if c is missing value then return
-        if (count of sheets of c) > 0 then
-          if frontmost of p then key code 53
-        else
-          click button "Cancel" of c
-        end if
-      end try
-      delay 0.5
-    end repeat
+    if my openedPanel is missing value or not (frontmost of p) then return
+    if item 1 of my openedPanel is not "open_panel" then return
+    if (my openChooser(p)) is not my openedPanel then return
+    set idx to item 2 of my openedPanel
+    set c to a reference to window idx of p
+    if item 3 of my openedPanel is 1 then set c to a reference to sheet 1 of window idx of p
+    if (count of sheets of c) is not 0 then return
+    if (count splitter groups of c) is not 1 then return
+    if (value of attribute "AXIdentifier" of button "Cancel" of splitter group 1 of c) is not "CancelButton" then return
+    if (name of c) is "Open" and (frontmost of p) then click button "Cancel" of splitter group 1 of c
   end tell
 end closeOurChooser
 
 on run argv
   set thePid to (item 1 of argv) as integer
-  set outcome to my loadProject(thePid, item 2 of argv, item 3 of argv)
+  set oldTitle to item 4 of argv
+  set outcome to my loadProject(thePid, item 2 of argv, item 3 of argv, oldTitle, item 5 of argv)
   if outcome starts with "chooser " then
     tell application "System Events"
       set processId to id of first process whose unix id is thePid
       set p to a reference to application process id processId
-      if (unix id of p) is not thePid then error "Studio process changed"
-      my closeOurChooser(p)
+      if my sameDocument(p, thePid, oldTitle) then my closeOurChooser(p)
     end tell
     return text 9 thru -1 of outcome
   end if
   return outcome
 end run
 
--- Results that start with "chooser " mean: our own file chooser may still be open.
-on loadProject(thePid, filePath, wantTitle)
+on loadProject(thePid, filePath, wantTitle, oldTitle, expectedFolder)
   tell application "System Events"
     set processId to id of first process whose unix id is thePid
     set p to a reference to application process id processId
     if (unix id of p) is not thePid then error "Studio process changed"
-    set oldTitle to my mainTitle(p)
     set dlg to my dialogState(p)
-    -- "blocked" means nothing was touched. The caller then opens the file in a window of its own instead.
     if dlg starts with "modal:" then return "blocked:Studio is asking about " & (text 7 thru -1 of dlg)
     if dlg is "open_panel" then return "blocked:An Open dialog is already in use"
-    if oldTitle is "" then return "blocked:Could not verify the current Studio project"
     if oldTitle starts with "* " then return "blocked:The project open in Studio has unsaved changes"
+    if not my sameDocument(p, thePid, oldTitle) then return "blocked:Studio's preview changed"
 
     -- Bring Studio forward and WAIT for it: every keystroke below goes to the system-frontmost app.
     set frontmost of p to true
@@ -586,6 +572,8 @@ on loadProject(thePid, filePath, wantTitle)
     try
       set itemToOpen to my openItem(p)
       if not (enabled of itemToOpen) then return "blocked:The Open Project menu is disabled"
+      if not my sameDocument(p, thePid, oldTitle) then return "blocked:Studio's preview changed"
+      if (my dialogState(p)) is not "" then return "blocked:Studio's dialog changed"
       if not (frontmost of p) then return "blocked:Studio lost focus"
       click itemToOpen
     on error errm
@@ -606,59 +594,70 @@ on loadProject(thePid, filePath, wantTitle)
     if not (frontmost of p) then return "chooser error: Bambu Studio lost focus before the path could be entered"
 
     -- The path field must belong to a freshly opened chooser in this process.
-    set chooser to my openChooser(p)
-    if chooser is missing value then return "chooser blocked:Could not identify a unique Open dialog"
-    set sheetUp to false
-    repeat 2 times
-      if (my dialogState(p)) is not "open_panel" then return "chooser blocked:The Open dialog changed"
-      if (count of sheets of chooser) is not 0 then return "chooser blocked:Check the Open dialog"
-      if not (frontmost of p) then return "chooser error: Bambu Studio lost focus before the path could be entered"
-      keystroke "g" using {command down, shift down}
-      repeat 30 times
-        try
-          if (count of sheets of chooser) > 0 then
-            set sheetUp to true
-            exit repeat
-          end if
-        end try
-        delay 0.1
-      end repeat
-      if sheetUp then exit repeat
-      delay 0.5
+    set my openedPanel to my openChooser(p)
+    if item 1 of my openedPanel is not "open_panel" then return "chooser blocked:Could not identify a unique Open dialog"
+    set idx to item 2 of my openedPanel
+    set chooser to a reference to window idx of p
+    if item 3 of my openedPanel is 1 then set chooser to a reference to sheet 1 of window idx of p
+    if not my sameDocument(p, thePid, oldTitle) then return "chooser blocked:Studio's preview changed"
+    if (count of sheets of chooser) is not 0 then return "chooser blocked:Check the Open dialog"
+    if (name of chooser) is not "Open" or not (frontmost of p) then return "chooser blocked:Studio lost focus"
+    keystroke "g" using {command down, shift down}
+    repeat 50 times
+      delay 0.1
+      if (my openChooser(p)) is not my openedPanel then return "chooser blocked:The Open dialog changed"
+      if (count of sheets of chooser) > 0 then exit repeat
     end repeat
-    if not sheetUp then return "chooser error: the chooser's Go-to-folder field never appeared"
 
     if not (frontmost of p) then return "chooser blocked:Studio lost focus before path entry"
-    if (my dialogState(p)) is not "open_panel" then return "chooser blocked:The Open dialog changed"
-    if (count of sheets of chooser) is not 1 then return "chooser blocked:Check the Open dialog"
-    set entry to value of attribute "AXFocusedUIElement" of p
-    if (role of entry) is not "AXTextField" and (role of entry) is not "AXComboBox" then return "chooser blocked:Check path field"
+    if (count of sheets of chooser) is not 1 then return "chooser blocked:Check the Go to Folder sheet"
+    -- AXFocusedUIElement returns a name-based specifier which can target a different Studio.
+    if (value of attribute "AXIdentifier" of sheet 1 of chooser) is not "GoToWindow" then return "chooser blocked:Check the Go to Folder sheet"
+    if (count of text fields of sheet 1 of chooser) is not 1 then return "chooser blocked:Check path field"
+    set entry to a reference to text field 1 of sheet 1 of chooser
+    if not my sameDocument(p, thePid, oldTitle) then return "chooser blocked:Studio's preview changed"
+    if (my openChooser(p)) is not my openedPanel then return "chooser blocked:The Open dialog changed"
+    if (value of attribute "AXIdentifier" of entry) is not "PathTextField" or not (value of attribute "AXFocused" of entry) then return "chooser blocked:The focused field changed"
     if not (frontmost of p) then return "chooser blocked:Studio lost focus"
-    if (value of attribute "AXFocusedUIElement" of p) is not entry then return "chooser blocked:The focused field changed"
     set value of entry to filePath
     delay 0.4
-    if not (frontmost of p) then return "chooser blocked:Studio lost focus"
-    if (my dialogState(p)) is not "open_panel" then return "chooser blocked:The Open dialog changed"
+    if not my sameDocument(p, thePid, oldTitle) then return "chooser blocked:Studio's preview changed"
+    if (my openChooser(p)) is not my openedPanel then return "chooser blocked:The Open dialog changed"
     if (count of sheets of chooser) is not 1 or (value of entry) is not filePath then return "chooser blocked:Check path field"
-    if (value of attribute "AXFocusedUIElement" of p) is not entry then return "chooser blocked:The focused field changed"
+    if (value of attribute "AXIdentifier" of entry) is not "PathTextField" or not (value of attribute "AXFocused" of entry) then return "chooser blocked:The focused field changed"
     if not (frontmost of p) then return "chooser blocked:Studio lost focus"
     key code 36
     delay 0.7
-    if (my dialogState(p)) is "open_panel" then
+    if (my openChooser(p)) is my openedPanel then
       if (count of sheets of chooser) is not 0 then return "chooser blocked:Check the Go to Folder sheet"
-      if not (frontmost of p) then return "chooser blocked:Studio lost focus"
-      click button "Open" of chooser
+      if not my sameDocument(p, thePid, oldTitle) then return "chooser blocked:Studio's preview changed"
+      if (name of chooser) is not "Open" or (count splitter groups of chooser) is not 1 then return "chooser blocked:Check the Open dialog"
+      set controls to a reference to splitter group 1 of chooser
+      set confirmOpen to a reference to button "Open" of controls
+      if (value of attribute "AXIdentifier" of confirmOpen) is not "OKButton" or not (enabled of confirmOpen) then return "chooser blocked:Check the Open button"
+      -- A unique, private, single-file folder for each open. Check where Go to Folder actually landed.
+      if (count pop up buttons of controls) is not 1 then return "chooser blocked:Check the preview folder"
+      if (value of pop up button 1 of controls) is not expectedFolder then return "chooser blocked:The selected folder changed"
+      if (my openChooser(p)) is not my openedPanel or not (frontmost of p) then return "chooser blocked:Studio lost focus"
+      click button "Open" of controls
     end if
 
     -- Confirm the project really loaded. A prompt here (typically "save changes?") means it did NOT.
     repeat 160 times
       delay 0.25
-      set s to my dialogState(p)
-      if s starts with "modal:" then return "needs_answer:" & (text 7 thru -1 of s)
-      set currentTitle to my mainTitle(p)
-      if s is "" and currentTitle is not oldTitle then
-        if my isLoaded(currentTitle, wantTitle) then return "loaded:" & (my plainTitle(currentTitle))
-      end if
+      -- The chooser can disappear between "count windows" and an indexed read.
+      -- Only retry observations. Never press the Open button a second time.
+      try
+        if (unix id of p) is not thePid then error "Studio process changed"
+        set s to my dialogState(p)
+        if s starts with "modal:" then return "needs_answer:" & (text 7 thru -1 of s)
+        set currentTitle to my mainTitle(p)
+        if s is "" and currentTitle is not oldTitle then
+          if my isLoaded(currentTitle, wantTitle) then return "loaded:" & (my plainTitle(currentTitle))
+        end if
+      on error errm number errnum
+        if errnum is not in {-1719, -1728} then error errm number errnum
+      end try
     end repeat
 
     set s to my dialogState(p)
@@ -744,26 +743,13 @@ def _expected_title(path: Path) -> str:
     return path.stem
 
 
-def _frontmost_pid() -> int | None:
-    """The app in front (0 if unknown), or None if macOS doesn't answer: it is still asking the user whether this
-    connector may control other apps."""
-    try:
-        r = subprocess.run(["osascript", "-e",
-                            'tell application "System Events" to get unix id of '
-                            '(first process whose frontmost is true)'],
-                           capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL)
-    except subprocess.TimeoutExpired:
-        return None
-    except OSError:
-        return 0
-    out = r.stdout.strip()
-    return int(out) if out.isdigit() else 0
-
-
-def _load_in_running_studio(pid: int, path: Path) -> str:
+def _load_in_running_studio(pid: int, path: Path, expected_title: str) -> str:
+    if (type(pid) is not int or pid <= 0 or not isinstance(expected_title, str)
+            or not expected_title.strip() or expected_title.lstrip().startswith("*")):
+        return "blocked:Expected a verified, unmodified Studio preview."
     want = _expected_title(path)
     try:
-        r = subprocess.run(["osascript", "-", str(pid), str(path), want],
+        r = subprocess.run(["osascript", "-", str(pid), str(path), want, expected_title, path.parent.name],
                            input=_LOAD_SCRIPT, capture_output=True, text=True, timeout=120)
     except subprocess.TimeoutExpired:
         log_mod.getChild("open_in_studio").warning("pid=%s path=%s TIMED OUT", pid, path)
@@ -780,81 +766,16 @@ def _load_in_running_studio(pid: int, path: Path) -> str:
     return r.stdout.strip()
 
 
-def _own_window(path: Path, before: set[int]) -> str:
-    """Give the file to macOS the way a double-click does. A Studio that is already running then starts a second window
-    for it (GUI_App::MacOpenFiles), leaving the first one alone. This needs no Accessibility permission.
-    Returns "confirmed" once a new Studio was started with this very file, "requested" if a new one is there but doesn't
-    say which file it has, and "" if nothing appeared."""
-    for extra in ([], ["-n"]):  # -n: start a new copy even if the running one doesn't respond
-        try:
-            subprocess.run(["open", *extra, "-a", str(STUDIO_APP), str(path)], check=True, timeout=20)
-        except (OSError, subprocess.SubprocessError) as e:
-            log_mod.getChild("open_in_studio").warning("open %s failed: %s", extra, type(e).__name__)
-            continue
-        blank = False
-        for _ in range(20):
-            new = [file for pid, file in studio_gui_instances() if pid not in before]
-            if any(file and path.name in file for file in new):  # the name is unique to this request
-                return "confirmed"
-            blank = blank or None in new
-            time.sleep(0.5)
-        if blank:
-            return "requested"
-    return ""
-
-
 def _reuses_one_window() -> bool:
-    """Studio's own "only one instance" preference: it then loads every file into the window that is already open."""
+    """Do not launch a preview beside a personal project when Studio disallows separate instances."""
     try:
         from .printer import _read_studio_conf
-        return _read_studio_conf().get("app", {}).get("single_instance") in ("true", True, "1")
+        return _read_studio_conf().get("app", {}).get("single_instance") not in ("false", False, "0")
     except (OSError, ValueError, AttributeError):
-        return False
+        return True
 
 
 def open_in_studio(path: Path) -> tuple[str, str]:
-    """Open `path` in Bambu Studio, in the window that is already open if possible.
-
-    Returns (status, detail):
-      'opened'         no Studio was running; launched it with the file
-      'loaded'         loaded into the running Studio (detail = the window title it now shows)
-      'second_window'  the open window was busy or couldn't be driven (detail = why), so the file has its own
-      'requested'      Studio was asked to open the file, but nothing here shows that it did (detail = why)
-      'needs_answer'   Studio was given the file and is asking the user something (detail = the prompt's title); nothing
-                       was answered for them
-      'revealed'       none of that worked (detail = why); the file is selected in Finder
-    """
-    running = studio_gui_instances()
-    if not running:
-        try:
-            subprocess.run(["open", "-a", str(STUDIO_APP), str(path)], check=True, timeout=20)
-            return "opened", ""
-        except (OSError, subprocess.SubprocessError):
-            subprocess.run(["open", "-R", str(path)], check=True, timeout=20)
-            return "revealed", f"macOS couldn't start {STUDIO_APP}"
-
-    # Drive the copy the user is actually looking at; else one started with this file; else the oldest.
-    pids = [p for p, _ in running]
-    front = _frontmost_pid()
-    pid = front if front in pids else next((p for p, f in running if f == str(path)), running[0][0])
-
-    result = ("error: The window check timed out. Check whether macOS is asking about System Events. "
-              + mac_permissions.advice("Automation")
-              if front is None else _load_in_running_studio(pid, path))
-    status, _, detail = result.partition(":")
-    detail = detail.strip()
-    log_mod.getChild("open_in_studio").info("instances=%d pid=%d status=%s detail=%r",
-                                        len(running), pid, status, detail)
-    if status in ("loaded", "needs_answer"):
-        if len(running) > 1:
-            detail = (detail + " | " if detail else "") + \
-                     f"{len(running)} Studio windows are open. Check the revision in the title"
-        return status, detail
-    if _reuses_one_window():
-        subprocess.run(["open", "-a", str(STUDIO_APP), str(path)], check=True, timeout=20)
-        return "requested", f"{detail}. Studio is set to use one window, so answer what it shows there"
-    seen = _own_window(path, set(pids))
-    if seen:
-        return ("second_window" if seen == "confirmed" else "requested"), detail
-    subprocess.run(["open", "-R", str(path)], check=True, timeout=20)
-    return "revealed", detail
+    """Open a review in this workspace's dedicated Studio process. The caller holds .studio-window."""
+    from . import studio_session
+    return studio_session.open_review(path)

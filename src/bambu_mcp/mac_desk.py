@@ -227,6 +227,11 @@ class MacDesk:
         """Check a launch candidate without binding subsequent window reads to it."""
         return bool(title) and self._visible_document_pids(self._studio_pids(), title) == [pid]
 
+    def verify_preview(self, path: Path, pid: int | None, digest: str) -> int:
+        """Constrain review and Send to the same verified process and staged file."""
+        from . import studio_session
+        return studio_session.verify_copy(path, pid, digest, inspect=True)
+
     def _document_pids(self, pids):
         title = getattr(self, "_review_title", "")
         if not title:

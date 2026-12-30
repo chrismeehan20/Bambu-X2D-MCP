@@ -199,3 +199,13 @@ def test_delayed_activation_needs_the_original_app_and_an_idle_mouse(mac, change
             mac.switch(mac.other)
             mac.switch(mac.previous)
         assert focus.can_wake() == (change == "no_change")
+
+
+def test_interrupted_preview_tracks_focus_and_respects_user_switch(mac):
+    with studio_focus.return_to_previous_app() as focus:
+        assert studio_focus.track_preview(mac.studio.pid, waking=True)
+        assert focus.studio_pid == mac.studio.pid
+        mac.switch(mac.other)
+        assert not studio_focus.track_preview(mac.studio.pid, waking=True)
+    assert studio_focus.track_preview(mac.studio.pid, waking=True)
+    assert not mac.previous.activations

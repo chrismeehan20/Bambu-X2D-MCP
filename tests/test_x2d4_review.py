@@ -14,6 +14,7 @@ import pytest
 from bambu_mcp import connection, preflight, printer, setup_cli, slicer, threemf as mf
 from test_connection import config, modify, PIN
 from test_everyday_projects import PAUSE, add, events
+from test_review_and_slices import mac
 from test_x2d_regressions import api, checked, idle_status
 from test_x2d_studio_regressions import studio, PLA, PETG
 
@@ -188,11 +189,11 @@ def test_failed_client_update_keeps_old_registration_and_reports_failure(config,
     assert (registered, rc == 0) == (True, False)
 
 
-def test_an_unrelated_process_does_not_confirm_studio_opened_my_file(tmp_path, monkeypatch):
-    monkeypatch.setattr(slicer.subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=0))
-    monkeypatch.setattr(slicer.time, "sleep", lambda *_: None)
-    monkeypatch.setattr(slicer, "studio_gui_instances", lambda: [(101, None), (102, "unrelated.3mf")])
-    assert not slicer._own_window(tmp_path / "requested.3mf", {101})
+def test_an_unrelated_process_does_not_confirm_studio_opened_my_file(mac):
+    mac.launch_as = "/unrelated.3mf"
+    assert mac.open()[0] == "blocked"
+    assert mac.windows == [(100, None), (200, "/unrelated.3mf")]
+    assert len(mac.launches) == 1 and not mac.loads and not mac.previews
 
 
 def test_petg_undo_cannot_be_marked_ready_through_external_inspection(studio, models, monkeypatch):

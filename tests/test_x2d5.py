@@ -13,6 +13,7 @@ from bambu_mcp import connection as conn
 from bambu_mcp import threemf as mf
 from test_connection import PIN, SERIAL, config, modify
 from test_everyday_projects import CUSTOM, add, events
+from test_review_and_slices import mac
 from test_x2d_regressions import api, checked, idle_status, make_project
 from test_x2d_studio_regressions import PETG, PLA, create, studio
 
@@ -405,23 +406,14 @@ def test_changes_made_while_a_question_is_open_survive(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------- Studio on the Mac
-@pytest.mark.parametrize("window, status", [("{file}", "second_window"), (None, "requested"), ("/other/file.3mf", "revealed")])
-def test_only_a_studio_with_this_file_confirms_it(monkeypatch, tmp_path, window, status):
-    path, calls = tmp_path / "abc-Knob.3mf", []
-
-    def run(cmd, **_):
-        calls.append(cmd)
-        return SimpleNamespace(returncode=0, stdout="blocked:busy" if cmd[0] == "osascript" else "", stderr="")
-
-    def windows():
-        started = any(c[:2] == ["open", "-a"] for c in calls)
-        return [(100, None)] + ([(200, window and window.format(file=path))] if started else [])
-
-    monkeypatch.setattr(slicer.subprocess, "run", run)
-    monkeypatch.setattr(slicer.time, "sleep", lambda _: None)
-    monkeypatch.setattr(slicer, "studio_gui_instances", windows)
-    monkeypatch.setattr(slicer, "_reuses_one_window", lambda: False)
-    assert slicer.open_in_studio(path) == (status, "busy")
+@pytest.mark.parametrize("window, status", [
+    ("{file}", "opened"), (None, "blocked"), ("/other/file.3mf", "blocked"), ("{file}.backup", "blocked"),
+])
+def test_only_a_studio_with_this_file_confirms_it(mac, window, status):
+    mac.launch_as = window
+    assert mac.open()[0] == status
+    assert len(mac.launches) == 1 and not mac.loads
+    assert list(mac.previews) == ([200] if status == "opened" else [])
 
 
 @pytest.mark.parametrize("answer, inside", [("denied\n", True), ("fine\n", False), ("", False)])

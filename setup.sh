@@ -6,6 +6,11 @@ set -euo pipefail
 umask 077
 cd "$(dirname "$0")"
 
+if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ "$1" != "--upgrade" ]; }; then
+  echo "Usage: bash setup.sh [--upgrade]" >&2
+  exit 1
+fi
+
 find_uv() {
   command -v uv >/dev/null 2>&1 && return 0
   for d in /opt/homebrew/bin /usr/local/bin "$HOME/.local/bin"; do
@@ -15,7 +20,7 @@ find_uv() {
 }
 if ! find_uv; then
   for d in /opt/homebrew/bin /usr/local/bin; do if [ -x "$d/brew" ]; then PATH="$d:$PATH"; fi; done
-  if [ -t 0 ] && command -v brew >/dev/null 2>&1; then
+  if [ "$#" -eq 0 ] && [ -t 0 ] && command -v brew >/dev/null 2>&1; then
     printf "This needs uv (a Python installer). Install it with Homebrew now? [Y/n] "
     read -r yes || yes=n
     case "$yes" in ""|[yY]|[yY][eE][sS]) brew install uv ;; esac
@@ -31,6 +36,20 @@ if [ -L config.json ] || { [ -e config.json ] && [ ! -f config.json ]; }; then
   echo "Use a private, regular config.json file in this folder."
   exit 1
 fi
+
+# An in-place upgrade must never fall through to pairing, client registration or launcher setup.
+if [ "${1:-}" = "--upgrade" ]; then
+  if [ ! -x .venv/bin/python ] || [ ! -f config.json ]; then
+    echo "Run --upgrade in your existing installation. For a new installation run bash setup.sh." >&2
+    exit 1
+  fi
+  exec .venv/bin/python -I -B -c '
+import sys
+sys.path.insert(0, "src")
+from bambu_mcp.setup_cli import upgrade
+sys.exit(upgrade())'
+fi
+
 # Existing files are validated for ownership and hard links before Python tightens permissions.
 if [ ! -f config.json ]; then
   (set -C; cat config.json.example > config.json)

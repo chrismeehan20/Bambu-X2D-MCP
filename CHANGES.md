@@ -1,5 +1,13 @@
 # Bambu X2D MCP changes
 
+## 0.3.3
+
+- Reuse one verified Studio preview across projects and clients in a workspace. Leave personal windows, edited documents and older untracked previews alone.
+- Keep the Open dialog and Go to Folder field tied to the selected process. Recheck the destination folder and document when Studio closes the chooser. An uncertain result stops the operation.
+- Verify a private staging copy before review and dispatch. Replace an obsolete sliced preview with a disabled Open menu only after confirming that the old process exited.
+- Wait for the requested title before inspecting a newly launched Studio window. Pause after a startup crash and avoid duplicate launches.
+- Upgrade in place with `bash setup.sh --upgrade`. Verify the existing signed launcher and Claude Desktop registration before and after dependency installation. Preserve pairing, client settings and chat approval preferences.
+
 ## 0.3.2
 
 - Identify the program responsible for macOS permissions when possible. On an inconclusive lookup, ask the user to verify the program in the macOS prompt.

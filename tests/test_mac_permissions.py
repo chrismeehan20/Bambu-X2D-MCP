@@ -57,7 +57,7 @@ def test_studio_denial_names_owner_in_health_and_file_open(monkeypatch, tmp_path
     monkeypatch.setattr(slicer.subprocess, "run", lambda *a, **kwargs: response)
     result = health._studio_window(True)
     assert result["status"] == "warn" and "denied" in result["detail"]
-    for message in (result["what_to_do"], slicer._load_in_running_studio(7, tmp_path / "Test.3mf")):
+    for message in (result["what_to_do"], slicer._load_in_running_studio(7, tmp_path / "Test.3mf", "Previous document")):
         assert "Bambu X2D Connector" in message and pane in message
         assert ("System Events" in message) == (pane == "Automation")
         assert "/Users/" not in message and "Turn on" not in message

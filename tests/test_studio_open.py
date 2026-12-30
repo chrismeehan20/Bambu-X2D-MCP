@@ -16,9 +16,65 @@ def test_health_and_loader_resolve_the_same_command():
     assert "click " not in slicer._GUI_CHECK_SCRIPT
     loader = slicer._LOAD_SCRIPT
     assert loader.index("enabled of itemToOpen") < loader.index("click itemToOpen")
-    assert loader.count("my openChooser(p)") == 2  # path entry and cleanup
-    assert 'windows of p whose name is "Open"' in loader
+    assert loader.count("my sameDocument(p, thePid, oldTitle)") >= 5
+    menu = loader[loader.index("set itemToOpen"):loader.index("click itemToOpen")]
+    assert "my sameDocument(p, thePid, oldTitle)" in menu
+    assert 'if documentTitle is not missing value then return ""' in loader
+
+
+def test_open_panel_stays_indexed_to_its_process_through_sheet_changes():
+    loader = slicer._LOAD_SCRIPT
+    # Returning an object from System Events can replace its PID and index
+    # with a non-unique app/window name even before the first sheet query.
+    assert 'windows of p whose name is "Open"' not in loader
+    assert 'window "Open"' not in loader and "contents of w" not in loader
     assert "my isDialogRole(subrole of w)" in loader
+    assert 'role of sheet 1 of w' in loader
+    assert 'set chooser to a reference to window idx of p' in loader
+    assert 'set chooser to a reference to sheet 1 of window idx of p' in loader
+    assert 'if (my openChooser(p)) is not my openedPanel' in loader
+    assert 'set entry to value of attribute "AXFocusedUIElement"' not in loader
+    assert 'set entry to a reference to text field 1 of sheet 1 of chooser' in loader
+    assert '"PathTextField"' in loader and '"GoToWindow"' in loader
+    assert 'splitter group 1 of chooser' in loader and '"OKButton"' in loader
+    assert 'is not expectedFolder' in loader and '{-1719, -1728}' in loader
+    for event in ('keystroke "g"', 'key code 36', 'click button "Open"', 'click button "Cancel"'):
+        assert loader.count(event) == 1
+    assert 'key code 53' not in loader  # no blind dismissal of a replacement sheet
+
+
+def test_loading_a_review_requires_a_clean_exact_title_and_one_attempt(tmp_path, monkeypatch):
+    calls = []
+    path = tmp_path / "New review.gcode.3mf"
+    title = "Earlier review.gcode - BambuStudio"
+
+    def timeout(cmd, **kwargs):
+        calls.append(cmd)
+        assert kwargs["input"] == slicer._LOAD_SCRIPT
+        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+    monkeypatch.setattr(slicer.subprocess, "run", timeout)
+    for pid, old in ((0, title), (True, title), (5, ""), (5, "* " + title), (5, "*" + title), (5, "  * " + title)):
+        assert slicer._load_in_running_studio(pid, path, old).startswith("blocked:")
+    assert calls == []
+    assert "timed out" in slicer._load_in_running_studio(5, path, title)
+    assert calls == [["osascript", "-", "5", str(path), path.stem, title, path.parent.name]]
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="AppleScript requires macOS")
+def test_preview_title_match_rejects_other_revisions_and_longer_names():
+    script = slicer._LOAD_SCRIPT
+    pure = script[script.index("on plainTitle(t)"):script.index("end isLoaded") + len("end isLoaded")]
+    assert "tell application" not in pure
+    checks = r'''
+repeat with titleText in {"ABC-Job.gcode", "ABC-Job.gcode.3mf", "ABC-Job.gcode - BambuStudio", "ABC-Job.gcode.3mf - Bambu Studio 2.9"}
+  if not my isLoaded(contents of titleText, "ABC-Job.gcode") then error "missing title"
+end repeat
+repeat with titleText in {"abc-Job.gcode", "ABC-Job.gcode.3mf.bak", "ABC-Job.gcode - another", "ABD-Job.gcode"}
+  if my isLoaded(contents of titleText, "ABC-Job.gcode") then error "wrong title"
+end repeat
+'''
+    subprocess.run(["/usr/bin/osascript", "-"], input=pure + checks, text=True, check=True, timeout=10)
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="AppleScript requires macOS")

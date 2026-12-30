@@ -51,7 +51,9 @@ For camera pictures, turn on **LAN Only Liveview** on the printer's screen, if y
 
 Claude Desktop can run a local connector under its own macOS permission entry. To make the entry recognizable, choose **Bambu X2D Connector** during `bash setup.sh`. If Claude Desktop already has an entry, confirm the replacement separately. Building the launcher alone leaves that registration unchanged. Claude Code and Codex keep using the Python command.
 
-The launcher starts the Python interpreter and server in this checkout. Keep the checkout in place. Setup signs the app locally and verifies it before registration. It stores each build under `~/Library/Application Support/Bambu X2D MCP/Launchers/` so that syncing the checkout won't modify the signed app. Setup reuses an unchanged, verified build. Moving the checkout or changing the launcher can create a separate build and require new permissions.
+The launcher starts the Python interpreter and server in this checkout. Setup signs the app locally and stores it under `~/Library/Application Support/Bambu X2D MCP/Launchers/`. It verifies the signed app before registration and reuses a matching launcher on later runs.
+
+**Keep the installation at the same path.** Routine [in-place upgrades](#upgrade) can change the Python server, tools and skills while keeping the approved launcher. Moving the installation or changing the launcher's native code, icon or app metadata can require a new signed build. macOS may ask you to grant permissions again. Each client can have its own permission owner.
 
 Building a new launcher needs Apple's command line tools. If the build fails, setup explains which step failed and keeps any existing Desktop registration. For a first installation you can choose Python instead. After switching launchers, quit Claude Desktop completely, reopen it and run `health_check` there.
 
@@ -81,7 +83,20 @@ The [companion skill](skills/bambu-x2d/SKILL.md) teaches the client how to compa
 
 ## Upgrade
 
-Stop any background watch with `watch_print(action="stop")` and wait for it to stop. Quit the apps that use the connector. Keep a backup of the old folder. Copy `projects/` and `config.json` from the old folder into this one, then run `bash setup.sh` here. Your apps keep the old entry until the new one has been accepted. If the old config had the camera, network discovery or opening files in Studio turned off, it offers to turn them on. Slice old projects again before you print them.
+Starting with v0.3.3, you can upgrade an existing installation without rerunning pairing or changing client registrations.
+
+1. Stop any background watch with `watch_print(action="stop")` and wait for it to stop. Quit the clients that use the connector and make a private backup of the installation.
+2. Update the source files **in the existing installation folder**. For a Git clone on `main`, use `git pull --ff-only`. For a release ZIP, unpack it elsewhere and copy the release contents into the existing folder. Keep your `config.json`, `projects/`, `.venv/` and other local files. For example, run this from the existing folder using the actual path to the extracted release. The trailing slash copies the contents.
+
+   ```sh
+   rsync -rlt --exclude=/config.json --exclude=/projects/ --exclude=/.venv/ --exclude=/.cache/ \
+     "/path/to/Bambu-X2D-MCP-0.3.3/" ./
+   ```
+
+3. Run `bash setup.sh --upgrade` in that same folder. It installs the locked Python dependencies. If Claude Desktop uses the named launcher, it verifies the signature before and after the update and checks that the launcher executable and registration stayed the same. It also works with the existing Python command or with Claude Code and Codex alone. This command skips launcher builds and permission requests. macOS still decides whether an existing grant applies.
+4. Refresh the [optional skill](#optional-ai-skill) in each client that uses it. Restart your clients and run `health_check` in each one. Slice old projects again before printing.
+
+If verification fails, first check that you updated the original folder and that Claude Desktop still points to the approved launcher. For a new installation, a missing virtual environment or an intentional change of launcher, run `bash setup.sh` for interactive setup. Review any proposed registration change before accepting it.
 
 If you move the checkout and setup cannot safely replace a customized CLI registration, update only `command` and `args` in that client's existing `bambu-x2d` entry using the paths shown by setup. Keep its environment, tool restrictions and timeouts. Rerun setup to verify the new paths.
 
@@ -151,7 +166,15 @@ A useful first request is “Create a project from my STL with the X2D 0.4 mm pr
 3. Check `project_summary` and `render_preview` after edits. `set_settings` changes any quality, support or filament setting, including the ones Studio only shows under Advanced. The printer's own definition and scripts stay as Bambu ships them; use `change_presets` for the nozzle size. `set_layer_pauses` pauses the print once it is a certain height, for example to drop in magnets. Support painting acts on whole triangles. Switching the entire project to manual supports requires `set_support_mode=true` and a nonempty selection.
 4. Call `slice` for the desired plate or 0 for all. Check the reported revision, plate, materials, toolpaths, warnings, time and estimated consumption. Every pause and custom command is looked up in the finished toolpath. If Studio left one out, the slice says so and the job can't be ready. After an edit or undo, slice again. Each client checks the active revision before exporting, displaying a sliced thumbnail, running preflight or opening Studio.
 5. Run `check_print` for the actual plate. **Ready** means the available digital checks matched the paired printer at that moment. **Blocked** means the tool found a conflict. **Unknown** means something the printer should report is missing. What it can't know is a note instead: how much is left on a spool that isn't Bambu's, or that you typed in a slightly different colour. Messages on the printer count too: serious ones block, and harmless ones, such as a Wi-Fi reconnect, are notes. Read the notes. Only ready sets `ready=true`. A missing or obsolete slice requires a fresh slice. Stock estimates can be imprecise.
-6. Use `open_in_bambu_studio` or `export_project`, or `start_print` if you turned control on. If Studio is already open, the file loads in that window. If that window has unsaved changes, is asking something, or can't be used, the file gets a second Studio window and the first keeps your work. If the connector can't see that Studio has the file, it says so. Verify the revision in the filename, plate type, objects, nozzle assignments and physical spools in Studio. Visually check that the correct plate is empty. You can answer supported preset prompts through chat. Resolve other prompts or warnings in Studio. A file handoff carries no print approval. Studio may ask you to slice an editable project again. For a regular-mode start, the connector opens a separate single-plate Preview copy and verifies that its toolpath matches the reviewed slice.
+6. Use `open_in_bambu_studio` or `export_project`, or `start_print` if you turned control on. Opening a document grants no print approval. Verify the revision, plate, objects, nozzles and physical spools. Visually check that the correct plate is clear. Studio may ask you to slice an editable project again. A regular-mode print review uses a single-plate preview with the verified toolpath.
+
+### One Studio preview per workspace
+
+The first review opens a dedicated Studio window. Clients sharing the workspace reuse it across projects. The connector tracks its launch file, process start time, window number and current document. It leaves personal projects and windows from older releases alone. Close those older windows yourself after saving any work you want to keep.
+
+The connector hands Studio a private copy in `~/Library/Application Support/Bambu X2D MCP/Previews/`. This avoids passing a Documents path to Studio at launch. It verifies the copy against the workspace file and checks again before sending. Replacing the preview removes the unchanged staging copy. Your project, review files and history remain in the workspace.
+
+If a dialog, edit or uncertain result prevents reuse, the connector stops. Resolve the prompt, save your edits or close the affected preview before asking again. If Studio disables Open Project, the connector can close a verified, unchanged sliced preview and replace it only after the old process exits. It never force-quits Studio. If Studio exits during startup, wait 90 seconds before requesting a new preview. When Studio allows only one instance, close any personal window first or enable multiple instances in Studio.
 
 ## Control the printer from the chat
 
