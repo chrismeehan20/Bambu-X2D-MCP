@@ -35,8 +35,8 @@ def _control(toolbar, scale, words):
     def near(rgb):
         return (np.abs(pixels - rgb) <= 25).all(axis=2)
 
-    # Studio 2.9 SideButton normal and hover colors. Exclude the pressed shade.
-    green = near(ui.GREEN) | near((48, 221, 112))
+    # Studio 2.9 SideButton normal (light and dark mode) and hover colors. Exclude the pressed shade.
+    green = near(ui.GREEN) | near(ui.DARK_GREEN) | near((48, 221, 112))
     candidates = []
     for top, bottom in ui._green_bands(green.sum(axis=1) >= 48 * scale):
         if not (18 * scale <= bottom - top <= 35 * scale and 28 * scale <= top and bottom <= 70 * scale):
@@ -52,7 +52,7 @@ def _control(toolbar, scale, words):
     if len(candidates) != 1:
         # A grey label is diagnostic only. Never infer a click point from disabled pixels.
         x, y = round(word.x0), round(word.y0)
-        grey = near((107, 107, 107))
+        grey = near((107, 107, 107)) | near((129, 129, 131))
         if (not candidates and 0 < x < toolbar.width and 0 < y < toolbar.height
                 and grey[y:round(word.y1), x:round(word.x1)].sum() > 120 * scale**2):
             return "disabled", None

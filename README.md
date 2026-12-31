@@ -90,7 +90,7 @@ Starting with v0.3.3, you can upgrade an existing installation without rerunning
 
    ```sh
    rsync -rlt --exclude=/config.json --exclude=/projects/ --exclude=/.venv/ --exclude=/.cache/ \
-     "/path/to/Bambu-X2D-MCP-0.3.4/" ./
+     "/path/to/Bambu-X2D-MCP-0.3.5/" ./
    ```
 
 3. Run `bash setup.sh --upgrade` in that same folder. It installs the locked Python dependencies. If Claude Desktop uses the named launcher, it verifies the signature before and after the update and checks that the launcher executable and registration stayed the same. It also works with the existing Python command or with Claude Code and Codex alone. This command skips launcher builds and permission requests. macOS still decides whether an existing grant applies.
@@ -196,7 +196,7 @@ Use a Claude Code or Codex session connected to the Mac running this connector. 
 
 ### When Print plate is unavailable
 
-In regular mode, keep the pointer free while Studio opens a print review. The connector looks for the English **Print plate** label inside the enabled green part of the toolbar button. The arrow beside a disabled button can still be green. The connector waits for two consistent readings, moves the pointer and verifies the button again before clicking once. Only a separate, approved request can press **Send**.
+In regular mode, keep the pointer free while Studio opens a print review. The connector looks for the English **Print plate** label inside the enabled green part of the toolbar button, in light or dark mode. The arrow beside a disabled button can still be green. The connector waits for two consistent readings, moves the pointer and verifies the button again before clicking once. Only a separate, approved request can press **Send**.
 
 If Studio blocks a review, the assistant should show the problem and any toolbar or prompt image, check `printer_status` and compare the full job name. A manual start can already be running. After a missing dialog or an unconfirmed Print plate click, clients sharing the workspace pause further attempts on that slice for one minute. Check Studio for a delayed dialog. Wait for a new request and fresh approval before starting a print. If Send itself might have been pressed, check the outcome and never resend automatically.
 
