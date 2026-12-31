@@ -9,8 +9,8 @@ from bambu_mcp import studio_ui as ui
 WINDOW = ui.Window(1, ui.SEND_TITLE, 0, 0, 700, 690)
 
 
-def footer(scale=1, green=ui.GREEN):
-    picture = Image.new("RGB", (700 * scale, 690 * scale), "white")
+def footer(scale=1, green=ui.GREEN, background="white"):
+    picture = Image.new("RGB", (700 * scale, 690 * scale), background)
     draw = ImageDraw.Draw(picture)
     words = []
 
@@ -38,8 +38,9 @@ def footer(scale=1, green=ui.GREEN):
 
 
 @pytest.mark.parametrize("scale", [1, 2])
-def test_green_outlines_links_and_clipped_headings(scale):
-    picture, words = footer(scale)
+@pytest.mark.parametrize("theme", [{}, {"green": (33, 164, 82), "background": "#2D2D31"}], ids=["light", "dark"])
+def test_green_outlines_links_and_clipped_headings(scale, theme):
+    picture, words = footer(scale, **theme)
     assert ui.green_button(picture, WINDOW, words) == (630, 646)
     for key, active in [("timelapse", "off"), ("bed_leveling", "on"), ("flow_calibration", "on")]:
         assert ui._option_change(picture, WINDOW, words, key, active) is None
