@@ -8,7 +8,7 @@ import numpy as np
 from PIL import Image
 
 from .control import ControlError
-from .studio_ui import GREEN, PRESET_TITLE, Window, Word, _srgb
+from .studio_ui import DARK_GREEN, GREEN, PRESET_TITLE, Window, Word, _srgb
 
 
 _QUESTION = "A new configuration package available, Do you want to install it?"
@@ -56,26 +56,31 @@ def _buttons(picture, dialog, scale, ok, cancel):
     top = round((dialog.h - 64) * scale)
     footer = picture.crop((0, top, picture.width, round((dialog.h - 27) * scale)))
     pixels = np.asarray(_srgb(footer), dtype=np.int16)
-    green = (np.abs(pixels - GREEN) <= 42).all(axis=2)
-    white = pixels.min(axis=2) >= 225
-    dark = pixels.max(axis=2) <= 115
+    low, high = pixels.min(axis=2), pixels.max(axis=2)
+    # The footer is mostly empty. In dark mode Studio swaps the paper and ink colors and changes the green.
+    # The OK label is paper colored in both modes. The limits allow the same edge blending in each.
+    if np.median(high) <= 75:
+        accent, paper, ink = DARK_GREEN, high <= 75, low >= 170
+    else:
+        accent, paper, ink = GREEN, low >= 225, high <= 115
+    green = (np.abs(pixels - accent) <= 42).all(axis=2)
     install, fill = _button_bounds(green, scale, top, (50, 61), "OK button")
-    dismiss, border = _button_bounds(dark, scale, top, (53, 64), "Cancel button")
-    _require(green[fill].mean() >= .75 and white[border].mean() >= .60, "button styling")
-    # The Cancel label must be inside a real outline. Dark text alone is insufficient.
-    frame = dark[border]
+    dismiss, border = _button_bounds(ink, scale, top, (53, 64), "Cancel button")
+    _require(green[fill].mean() >= .75 and paper[border].mean() >= .60, "button styling")
+    # The Cancel label must be inside a real outline. Text alone is insufficient.
+    frame = ink[border]
     for edge in (frame, frame.T):
         _require(edge[:2 * scale].any(axis=0).mean() >= .55 and edge[-2 * scale:].any(axis=0).mean() >= .55,
                  "Cancel outline")
-    for label, (x, y), ink, right_gap, width in (
-        (ok, install, white, 123, (11, 27)), (cancel, dismiss, dark, 55, (29, 47)),
+    for label, (x, y), mask, right_gap, width in (
+        (ok, install, paper, 123, (11, 27)), (cancel, dismiss, ink, 55, (29, 47)),
     ):
         _require(abs(dialog.w - x - right_gap) <= 6 and abs(dialog.h - y - 47) <= 5
                  and abs((label.x0 + label.x1) / (2 * scale) - x) <= 3
                  and abs((label.y0 + label.y1) / (2 * scale) - y) <= 3
                  and width[0] <= (label.x1 - label.x0) / scale <= width[1]
                  and 8 <= (label.y1 - label.y0) / scale <= 17, "button position")
-        text = ink[round(label.y0) - top:round(label.y1) - top, round(label.x0):round(label.x1)]
+        text = mask[round(label.y0) - top:round(label.y1) - top, round(label.x0):round(label.x1)]
         _require(.055 <= text.mean() <= .65, "button label contrast")
     _require(63 <= dismiss[0] - install[0] <= 74 and abs(dismiss[1] - install[1]) <= 2, "button layout")
     return install, dismiss

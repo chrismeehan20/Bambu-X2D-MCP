@@ -1,10 +1,8 @@
 # Bambu X2D MCP changes
 
-## Unreleased
+## 0.3.6
 
-- Say whether the camera sent no video, sent video without a complete picture, or never started its stream. All three used to be reported as an unusable or undecodable stream. The message and the health check now suggest closing live view in Bambu's apps, trying again after the print, and restarting the printer only as a last step.
-- End a stalled camera session with TEARDOWN before disconnecting. Only successful reads did so before, which left it to the printer to notice an abandoned session before the reconnect.
-- Reconnect once when the camera accepts a connection but never answers. This was treated as a decoding error and not retried.
+- Read Studio's Configuration update prompt when macOS is in dark mode, so `studio_preset_update` can show the version and notes and press the approved button. Studio swaps the light and dark colors of this prompt there, and earlier versions refused it without clicking.
 
 ## 0.3.5
 

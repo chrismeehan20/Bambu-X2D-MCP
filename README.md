@@ -90,7 +90,7 @@ Starting with v0.3.3, you can upgrade an existing installation without rerunning
 
    ```sh
    rsync -rlt --exclude=/config.json --exclude=/projects/ --exclude=/.venv/ --exclude=/.cache/ \
-     "/path/to/Bambu-X2D-MCP-0.3.5/" ./
+     "/path/to/Bambu-X2D-MCP-0.3.6/" ./
    ```
 
 3. Run `bash setup.sh --upgrade` in that same folder. It installs the locked Python dependencies. If Claude Desktop uses the named launcher, it verifies the signature before and after the update and checks that the launcher executable and registration stayed the same. It also works with the existing Python command or with Claude Code and Codex alone. This command skips launcher builds and permission requests. macOS still decides whether an existing grant applies.
@@ -208,7 +208,7 @@ Status, camera checks and command-line slicing run in the background. A regular-
 
 When a **Configuration update** blocks a review, ask your assistant to inspect it with `studio_preset_update`. Inspection leaves the window in the background. The assistant shows the BBL version and release notes, then asks **Install** or **Cancel** every time. You can also leave the prompt alone. Either action requires control, GUI access, and a separate one-use review in the same session within ten minutes. The connector checks the same dialog, document, version, text and buttons again before pressing OK or Cancel. It never presses a second button automatically.
 
-Only the verified English BBL preset layout is supported. Application installers, firmware updates, other publishers, unfamiliar prompts and restarts remain manual. The connector reports `installed` only after it observes the reviewed version replace the previous one in Studio’s installed BBL manifest. If installation is unconfirmed, check the version in Studio before taking any further action. Run `health_check`, slice again after a preset change and review the print afresh. An update choice never starts a print.
+Only the verified English BBL preset layout is supported, in light or dark mode. Application installers, firmware updates, other publishers, unfamiliar prompts and restarts remain manual. The connector reports `installed` only after it observes the reviewed version replace the previous one in Studio’s installed BBL manifest. If installation is unconfirmed, check the version in Studio before taking any further action. Run `health_check`, slice again after a preset change and review the print afresh. An update choice never starts a print.
 
 ### Camera and window checks
 
