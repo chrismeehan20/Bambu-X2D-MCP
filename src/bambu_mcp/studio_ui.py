@@ -20,6 +20,7 @@ SEND_TITLE = "Send print job"
 STOP_TITLE = "Cancel print"
 PRESET_TITLE = "Configuration update"
 GREEN = (0, 174, 66)
+DARK_GREEN = (33, 164, 82)  # Studio repaints GREEN when macOS is in dark mode.
 _log = logging.getLogger("bambu_mcp.print_dialog")
 
 

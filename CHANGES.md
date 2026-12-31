@@ -1,5 +1,9 @@
 # Bambu X2D MCP changes
 
+## 0.3.5
+
+- Recognize the Print plate button when macOS is in dark mode. Studio draws it in a different green there, so 0.3.4 always stopped with `plate_unverified` before opening the Send dialog.
+
 ## 0.3.4
 
 - Check Studio in the background without activating it. Verify the process through System Events and read the window list and Open Project menu directly with batched Accessibility queries. Recheck a briefly empty macOS application list before reporting a missing process.

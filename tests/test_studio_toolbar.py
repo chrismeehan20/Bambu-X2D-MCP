@@ -12,27 +12,31 @@ from test_x2d7 import MAIN, SEND
 DOC = replace(MAIN, identity=object())
 LABEL = ui.Word("Print plate", 72, 43, 140, 59, .98)
 GREY, HOVER = (107, 107, 107), (48, 221, 112)
+# Studio follows the macOS appearance. Its StateColor map repaints these two in dark mode but not the hover shade.
+DARK, DARK_GREY = (33, 164, 82), (129, 129, 131)
 
 
-def image(color=ui.GREEN, scale=1, *, y=38, width=104):
+def image(color=ui.GREEN, scale=1, *, y=38, width=104, arrow=ui.GREEN):
     out = Image.new("RGB", (165 * scale, 75 * scale), "#303232")
     draw = ImageDraw.Draw(out)
 
     def box(x0, x1, fill):
         draw.rectangle((x0 * scale, y * scale, x1 * scale - 1, (y + 24) * scale - 1), fill=fill)
 
-    box(0, 21, ui.GREEN)     # part of Slice plate
-    box(31, 55, ui.GREEN)    # dropdown stays green even when the button is grey
+    box(0, 21, arrow)     # part of Slice plate
+    box(31, 55, arrow)    # dropdown stays green even when the button is grey
     box(161 - width, 161, color)
     return out
 
 
 @pytest.mark.parametrize("scale", [1, 2, 3])
-@pytest.mark.parametrize("color,state", [(ui.GREEN, "ready"), (HOVER, "ready"), (GREY, "disabled"),
-                                         ((23, 129, 63), "unverified")])
-def test_only_the_enabled_body_counts(scale, color, state):
+@pytest.mark.parametrize("arrow,color,state", [
+    (ui.GREEN, ui.GREEN, "ready"), (ui.GREEN, HOVER, "ready"), (ui.GREEN, GREY, "disabled"),
+    (ui.GREEN, (23, 129, 63), "unverified"),
+    (DARK, DARK, "ready"), (DARK, HOVER, "ready"), (DARK, DARK_GREY, "disabled"), (DARK, (23, 129, 63), "unverified")])
+def test_only_the_enabled_body_counts(scale, arrow, color, state):
     label = ui.Word("Print plate", *(v * scale for v in (72, 43, 140, 59)))
-    actual, bounds = toolbar._control(image(color, scale), scale, [label])
+    actual, bounds = toolbar._control(image(color, scale, arrow=arrow), scale, [label])
     assert actual == state
     assert bool(bounds) == (state == "ready")
 
@@ -62,7 +66,7 @@ class Native:
         self.now = 0.
         self.visible = [DOC]
         self.focused = True
-        self.color = ui.GREEN
+        self.color = self.arrow = ui.GREEN
         self.words_seen = [LABEL]
         self.delay = 1
         self.first_down = None
@@ -84,7 +88,7 @@ class Native:
     def picture(self, window):
         self.reads += 1
         im = Image.new("RGB", (1200, 800))
-        im.paste(image(self.color), (1035, 0))
+        im.paste(image(self.color, arrow=self.arrow), (1035, 0))
         return im
 
     def words(self, crop):
@@ -112,13 +116,14 @@ def attempt(native, deadline=100):
     return ui._open(native, DOC.title, {"pid": DOC.pid, "document": DOC.identity}, deadline)
 
 
-def test_wait_for_stable_enabled_body_then_recheck_hover_and_click_once(native):
-    native.color = GREY
+@pytest.mark.parametrize("green,grey", [(ui.GREEN, GREY), (DARK, DARK_GREY)])
+def test_wait_for_stable_enabled_body_then_recheck_hover_and_click_once(native, green, grey):
+    native.arrow, native.color = green, grey
 
     def pause(seconds):
         native.now += seconds
         if native.now > 2:
-            native.color = ui.GREEN
+            native.color = green
 
     native.pause = pause
     native.quartz.after_move = lambda: setattr(native, "color", HOVER)
