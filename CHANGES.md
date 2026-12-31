@@ -1,5 +1,9 @@
 # Bambu X2D MCP changes
 
+## 0.3.6
+
+- Read Studio's Configuration update prompt when macOS is in dark mode, so `studio_preset_update` can show the version and notes and press the approved button. Studio swaps the light and dark colors of this prompt there, and earlier versions refused it without clicking.
+
 ## 0.3.5
 
 - Recognize the Print plate button when macOS is in dark mode. Studio draws it in a different green there, so 0.3.4 always stopped with `plate_unverified` before opening the Send dialog.
