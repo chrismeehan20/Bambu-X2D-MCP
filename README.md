@@ -212,7 +212,7 @@ Only the verified English BBL preset layout is supported, in light or dark mode.
 
 ### Camera and window checks
 
-Clients sharing one installation take turns reading the camera. A snapshot has a bounded wait and one reconnect if the video stalls. The connector checks permission and pairing again before reconnecting. It never substitutes an earlier frame for a missing live view. If a view is unavailable, close other camera viewers and try `health_check(include_camera=true)`. Use a separate physical check when needed.
+Clients sharing one installation take turns reading the camera. A snapshot has a bounded wait and one reconnect if the video stalls. The connector checks permission and pairing again before reconnecting. It never substitutes an earlier frame for a missing live view. If a view is unavailable, the message says whether the camera sent no video or sent video without a complete picture. Close live view in Bambu Studio and Bambu Handy, then try `health_check(include_camera=true)`. If that doesn't help, try again after the print, because the camera can come back by itself. Restart the printer only if it still sends nothing then. Status can look normal while the camera sends nothing. Use a separate physical check when needed.
 
 The Studio window diagnostic prefers visible documents without blocking dialogs. On supported Macs, it asks System Events to verify the Studio process, then reads the window list and the enabled **Open Project** command directly through Accessibility. It batches menu reads and briefly rechecks an empty macOS application list. A missing permission, disabled command or unresponsive window normally produces a warning. Finding a menu through Accessibility alone cannot verify Automation permission.
 

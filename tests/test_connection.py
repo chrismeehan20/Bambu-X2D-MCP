@@ -426,7 +426,7 @@ def test_camera_keeps_image_in_memory_and_decode_errors_private(config, monkeypa
     monkeypatch.setattr(prn, "_TlsRelay", lambda *_: relay)
     frame = SimpleNamespace(key_frame=True, to_image=lambda: SimpleNamespace(
         save=lambda output, *a, **kw: output.write(b"jpeg")))
-    decoder = SimpleNamespace(decode=lambda **kw: [frame])
+    decoder = SimpleNamespace(demux=lambda **kw: [SimpleNamespace(size=100, decode=lambda: [frame])])
     monkeypatch.setattr(av, "open", lambda *a, **kw: nullcontext(decoder))
     modify(config, allow_camera=True)
     level = av.logging.get_level()

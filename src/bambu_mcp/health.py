@@ -189,10 +189,8 @@ def run(config: Path, cache: Path, include_camera: bool = False, include_gui: bo
             checks.append(_c("printer_camera", OK, "Camera picture received and discarded."))
         except (connection.ConfigurationError, prn.CameraOff, prn.IdentityError, prn.AuthenticationError) as e:
             checks.append(_c("printer_camera", FAIL, str(e)))
-        except prn.NoCameraFrame:
-            checks.append(_c("printer_camera", FAIL, "No usable live frame arrived within the camera check budget.",
-                             "Close other camera viewers, check LAN Only Liveview and try a fresh picture. "
-                             "If the camera stays unavailable, check the bed another way."))
+        except prn.NoCameraFrame as e:
+            checks.append(_c("printer_camera", FAIL, str(e), "Until a picture arrives, check the bed another way."))
         except Exception as e:
             checks.append(_c("printer_camera", FAIL, f"Camera check failed ({type(e).__name__}).",
                              "Check LAN Only Liveview and close other viewers before retrying."))

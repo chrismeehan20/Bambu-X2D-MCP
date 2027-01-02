@@ -2,6 +2,7 @@
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from unittest.mock import Mock
 import json
 import stat
 
@@ -279,3 +280,11 @@ def test_cli_spare_not_removed_without_confirmation(monkeypatch):
     monkeypatch.setattr(setup_cli.subprocess, "run", run)
     monkeypatch.setattr(setup_cli, "_ask", lambda *_: next(answers))
     assert not setup_cli.add_to_cli("codex", "Test", [])
+
+
+def test_health_check_says_why_there_is_no_picture(config, monkeypatch, tmp_path):
+    monkeypatch.setattr(conn, "status", Mock(side_effect=conn.ConfigurationError("not needed here")))
+    monkeypatch.setattr(conn, "camera", Mock(side_effect=prn.NoCameraFrame("The X2D camera sent no video.")))
+    result = health.run(config, tmp_path, include_camera=True)
+    check = next(c for c in result["checks"] if c["check"] == "printer_camera")
+    assert check["status"] == "fail" and check["detail"] == "The X2D camera sent no video."
