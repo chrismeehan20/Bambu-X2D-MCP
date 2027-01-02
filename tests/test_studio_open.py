@@ -1,168 +1,22 @@
-"""Check Studio's Open command without sending events to Studio or System Events."""
+"""Read Studio's windows and menu without sending events to Studio or System Events."""
 import subprocess
 import sys
 from types import SimpleNamespace
 
 import pytest
 
-from bambu_mcp import mac_desk, slicer, studio_focus
+from bambu_mcp import mac_desk, slicer
 from bambu_mcp.control import ControlError
 
 
-def test_health_and_loader_resolve_the_same_command():
-    for script in (slicer._GUI_CHECK_SCRIPT, slicer._LOAD_SCRIPT):
-        assert script.startswith(slicer._OPEN_MENU)
-        assert script.count("my openItem(p)") == 1
-    assert "click " not in slicer._GUI_CHECK_SCRIPT
-    loader = slicer._LOAD_SCRIPT
-    assert loader.index("enabled of itemToOpen") < loader.index("click itemToOpen")
-    assert loader.count("my sameDocument(p, thePid, oldTitle)") >= 5
-    menu = loader[loader.index("set itemToOpen"):loader.index("click itemToOpen")]
-    assert "my sameDocument(p, thePid, oldTitle)" in menu
-    assert 'if documentTitle is not missing value then return ""' in loader
-
-
-def test_open_panel_stays_indexed_to_its_process_through_sheet_changes():
-    loader = slicer._LOAD_SCRIPT
-    # Returning an object from System Events can replace its PID and index
-    # with a non-unique app/window name even before the first sheet query.
-    assert 'windows of p whose name is "Open"' not in loader
-    assert 'window "Open"' not in loader and "contents of w" not in loader
-    assert "my isDialogRole(subrole of w)" in loader
-    assert 'role of sheet 1 of w' in loader
-    assert 'set chooser to a reference to window idx of p' in loader
-    assert 'set chooser to a reference to sheet 1 of window idx of p' in loader
-    assert 'if (my openChooser(p)) is not my openedPanel' in loader
-    assert 'set entry to value of attribute "AXFocusedUIElement"' not in loader
-    assert 'set entry to a reference to text field 1 of sheet 1 of chooser' in loader
-    assert '"PathTextField"' in loader and '"GoToWindow"' in loader
-    assert 'splitter group 1 of chooser' in loader and '"OKButton"' in loader
-    assert 'is not expectedFolder' in loader and '{-1719, -1728}' in loader
-    for event in ('keystroke "g"', 'key code 36', 'click button "Open"', 'click button "Cancel"'):
-        assert loader.count(event) == 1
-    assert 'key code 53' not in loader  # no blind dismissal of a replacement sheet
-
-
-def test_loading_a_review_requires_a_clean_exact_title_and_one_attempt(tmp_path, monkeypatch):
-    calls = []
-    path = tmp_path / "New review.gcode.3mf"
-    title = "Earlier review.gcode - BambuStudio"
-
-    def timeout(cmd, **kwargs):
-        calls.append(cmd)
-        assert kwargs["input"] == slicer._LOAD_SCRIPT
-        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
-
-    monkeypatch.setattr(slicer.subprocess, "run", timeout)
-    for pid, old in ((0, title), (True, title), (5, ""), (5, "* " + title), (5, "*" + title), (5, "  * " + title)):
-        assert slicer._load_in_running_studio(pid, path, old).startswith("blocked:")
-    assert calls == []
-    assert "timed out" in slicer._load_in_running_studio(5, path, title)
-    assert calls == [["osascript", "-", "5", str(path), path.stem, title, path.parent.name]]
-
-
-@pytest.mark.parametrize("front,can_wake,allowed", [(8, False, False), (None, True, False),
-                                                   (8, True, True), (5, False, True)])
-def test_review_never_takes_focus_from_an_intervening_app(monkeypatch, tmp_path, front, can_wake, allowed):
-    calls = []
-
-    def run(cmd, **kwargs):
-        calls.append(cmd)
-        return SimpleNamespace(returncode=0, stdout="loaded:Job", stderr="")
-
-    monkeypatch.setattr(slicer.subprocess, "run", run)
-    monkeypatch.setattr(studio_focus, "_front_pid", lambda: front)
-    token = studio_focus._interaction.set(studio_focus._Focus(5, lambda: can_wake))
-    try:
-        result = slicer._load_in_running_studio(5, tmp_path / "Job.3mf", "Previous")
-    finally:
-        studio_focus._interaction.reset(token)
-    if allowed:
-        assert result == "loaded:Job" and len(calls) == 1 and calls[0][-1] == str(front)
-    else:
-        assert result.startswith("blocked:Focus changed") and not calls
-
-
-@pytest.mark.parametrize("code", [-1719, -1728])
-def test_unresolved_window_change_never_repeats_the_load(monkeypatch, tmp_path, code):
-    calls = []
-
-    def run(cmd, **kwargs):
-        calls.append(cmd)
-        return SimpleNamespace(returncode=1, stdout="", stderr=f"System Events: Invalid index. ({code})")
-
-    monkeypatch.setattr(slicer.subprocess, "run", run)
-    result = slicer._load_in_running_studio(5, tmp_path / "Job.3mf", "Previous")
-    assert result.startswith("error:") and "Do not repeat" in result and len(calls) == 1
+def test_the_menu_check_only_reads():
+    script = slicer._GUI_CHECK_SCRIPT
+    assert script.startswith(slicer._OPEN_MENU) and script.count("my openItem(p)") == 1
+    assert not any(action in script for action in ("click ", "keystroke ", "key code ", "set frontmost"))
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="AppleScript requires macOS")
-def test_focus_and_stale_reference_handling_with_simulated_window_reads():
-    loader = slicer._LOAD_SCRIPT
-    pure = loader[loader.index("on settleFocus("):loader.index("end mainTitle") + len("end mainTitle")]
-    assert not any(s in pure for s in ("tell application", "click ", "keystroke ", "key code "))
-    # Stubs throw exactly the transient System Events errors seen while the
-    # window count was changing. Only the pure handlers above run on this Mac.
-    checks = r'''
-property observations : {10, 10, 11, 11, 11}
-property reads : 0
-on activePid()
-  set v to first item of observations
-  set observations to rest of observations
-  return v
-end activePid
-on scanChooser(p)
-  set reads to reads + 1
-  if reads is 1 then error "window gone" number -1719
-  if reads is 2 then error "sheet gone" number -1728
-  return {"open_panel", 1, 0}
-end scanChooser
-on scanTitle(p)
-  set reads to reads + 1
-  error "failure" number p
-end scanTitle
-if not my settleFocus(10, 11) or observations is not {} then error "did not await stable activation"
-set observations to {10, 11, 10}
-if my settleFocus(10, 11) then error "ignored return to original app"
-set observations to {10, 12}
-if my settleFocus(10, 11) then error "ignored third app"
-if (my focusLost("before path", false)) does not start with "blocked:" then error "pre-input"
-if (my focusLost("after path", true)) does not start with "error:" then error "uncertain handoff"
-if (my openChooser(11)) is not {"open_panel", 1, 0} or reads is not 3 then error "transient read"
-repeat with codeValue in {-1719, -1728, -1743}
-  set reads to 0
-  set c to contents of codeValue
-  try
-    my mainTitle(c)
-    error "missing error"
-  on error errm number errnum
-    if errnum is not c then error errm number errnum
-  end try
-  if c is -1743 and reads is not 1 then error "retried denial"
-  if c is not -1743 and reads is not 4 then error "incorrect retry count"
-end repeat
-'''
-    subprocess.run(["/usr/bin/osascript", "-"], input=pure + checks, text=True, check=True, timeout=10)
-
-
-@pytest.mark.skipif(sys.platform != "darwin", reason="AppleScript requires macOS")
-def test_preview_title_match_rejects_other_revisions_and_longer_names():
-    script = slicer._LOAD_SCRIPT
-    pure = script[script.index("on plainTitle(t)"):script.index("end isLoaded") + len("end isLoaded")]
-    assert "tell application" not in pure
-    checks = r'''
-repeat with titleText in {"ABC-Job.gcode", "ABC-Job.gcode.3mf", "ABC-Job.gcode - BambuStudio", "ABC-Job.gcode.3mf - Bambu Studio 2.9"}
-  if not my isLoaded(contents of titleText, "ABC-Job.gcode") then error "missing title"
-end repeat
-repeat with titleText in {"abc-Job.gcode", "ABC-Job.gcode.3mf.bak", "ABC-Job.gcode - another", "ABD-Job.gcode"}
-  if my isLoaded(contents of titleText, "ABC-Job.gcode") then error "wrong title"
-end repeat
-'''
-    subprocess.run(["/usr/bin/osascript", "-"], input=pure + checks, text=True, check=True, timeout=10)
-
-
-@pytest.mark.skipif(sys.platform != "darwin", reason="AppleScript requires macOS")
-def test_open_rules_only_recognize_unique_commands_and_dialog_roles():
+def test_open_rules_only_recognize_unique_commands():
     # Only the pure handlers run. Separators can have no accessible name.
     assert "tell application" not in slicer._OPEN_RULES
     checks = r'''
@@ -173,17 +27,14 @@ end repeat
 repeat with names in {{}, {"Open Project copy", "Open Recent Project", "Open"}, {"Open Project…", "Open Project..."}, {"Open Project", "Open Project"}}
   if my openProjectName(contents of names) is not missing value then error "ambiguous menu"
 end repeat
-if not (my isDialogRole("AXDialog") and my isDialogRole("AXSystemDialog")) then error "missing role"
-if my isDialogRole("AXStandardWindow") or my isDialogRole(missing value) then error "ordinary window"
 '''
     subprocess.run(["/usr/bin/osascript", "-"], input=slicer._OPEN_RULES + checks, text=True, check=True, timeout=10)
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="AppleScript requires macOS")
-@pytest.mark.parametrize("script", ["_GUI_CHECK_SCRIPT", "_LOAD_SCRIPT"])
-def test_open_scripts_compile_without_executing(script, tmp_path):
+def test_the_menu_check_compiles_without_executing(tmp_path):
     subprocess.run(["/usr/bin/osacompile", "-o", str(tmp_path / "test.scpt"), "-"],
-                   input=getattr(slicer, script), text=True, check=True, timeout=15)
+                   input=slicer._GUI_CHECK_SCRIPT, text=True, check=True, timeout=15)
 
 
 def fake_studio(monkeypatch):
@@ -260,11 +111,11 @@ def test_cold_studio_timeout_never_counts_as_a_window_or_command(monkeypatch):
 
 
 def test_system_events_preserves_process_identity_even_with_multiple_studios():
-    for script in (slicer._LOAD_SCRIPT, slicer._GUI_CHECK_SCRIPT):
-        # Assigning a process object by name can silently resolve to another Studio PID.
-        assert "set p to first process" not in script
-        assert "set p to a reference to application process id processId" in script
-        assert "if (unix id of p) is not thePid then error" in script
+    script = slicer._GUI_CHECK_SCRIPT
+    # Assigning a process object by name can silently resolve to another Studio PID.
+    assert "set p to first process" not in script
+    assert "set p to a reference to application process id processId" in script
+    assert "if (unix id of p) is not thePid then error" in script
 
 
 def test_exact_document_scopes_ax_reads_without_hiding_related_sheets():

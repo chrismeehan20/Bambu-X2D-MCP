@@ -44,7 +44,7 @@ def test_gui_rechecks_each_revision_and_never_advises_printing(api, checked, mon
         assert result["revision"] == artifact.name[:16]
         assert Path(result["file"]).read_bytes() == artifact.read_bytes()
     assert len(opened) == 2 and opened[0].name[:28] != opened[1].name[:28]
-    assert api.slicer._expected_title(opened[0]) != api.slicer._expected_title(opened[1])
+    assert opened[0].stem != opened[1].stem  # Studio shows the stem as the window title
     with pytest.raises(api.ToolError, match="Plate 2"):
         api.sliced_thumbnail("Sample", 2)
 

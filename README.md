@@ -90,7 +90,7 @@ Starting with v0.3.3, you can upgrade an existing installation without rerunning
 
    ```sh
    rsync -rlt --exclude=/config.json --exclude=/projects/ --exclude=/.venv/ --exclude=/.cache/ \
-     "/path/to/Bambu-X2D-MCP-0.3.6/" ./
+     "/path/to/Bambu-X2D-MCP-0.3.7/" ./
    ```
 
 3. Run `bash setup.sh --upgrade` in that same folder. It installs the locked Python dependencies. If Claude Desktop uses the named launcher, it verifies the signature before and after the update and checks that the launcher executable and registration stayed the same. It also works with the existing Python command or with Claude Code and Codex alone. This command skips launcher builds and permission requests. macOS still decides whether an existing grant applies.
@@ -170,11 +170,11 @@ A useful first request is “Create a project from my STL with the X2D 0.4 mm pr
 
 ### One Studio preview per workspace
 
-The first review opens a dedicated Studio window. Clients sharing the workspace reuse it across projects. The connector tracks its launch file, process start time, window number and current document. It leaves personal projects and windows from older releases alone. Close those older windows yourself after saving any work you want to keep.
+Each review opens in a dedicated Studio window. Clients sharing the workspace share that one preview across projects. The connector tracks its launch file, process start time, window number and current document, and waits up to 90 seconds for Studio to finish loading. It leaves personal projects and windows from older releases alone. Close those older windows yourself after saving any work you want to keep.
 
-The connector hands Studio a private copy in `~/Library/Application Support/Bambu X2D MCP/Previews/`. This avoids passing a Documents path to Studio at launch. It verifies the copy against the workspace file and checks again before sending. Replacing the preview removes the unchanged staging copy. Your project, review files and history remain in the workspace.
+The connector hands Studio a private copy in `~/Library/Application Support/Bambu X2D MCP/Previews/`. This avoids passing a Documents path to Studio at launch. It verifies the copy against the workspace file and checks again before sending. Replacing the preview removes the unchanged staging copy. A copy you saved changes to stays. Your project, review files and history remain in the workspace.
 
-If a dialog, edit or uncertain result prevents reuse, the connector stops. Resolve the prompt, save your edits or close the affected preview before asking again. If Studio disables Open Project, the connector can close a verified, unchanged sliced preview and replace it only after the old process exits. It never force-quits Studio. If Studio exits during startup, wait 90 seconds before requesting a new preview. When Studio allows only one instance, close any personal window first or enable multiple instances in Studio.
+A new preview replaces the last one. The connector asks Studio to quit a verified, unchanged sliced preview first. It never force-quits Studio. Editable copies, edited previews and windows that are frozen or showing a dialog stay open next to the new one. The result mentions this so you can close the outdated window. If Studio asks a question about the new file, such as **Customized Preset** for your own filament profiles, the connector names the dialog and waits for a new request after you answer it. If Studio exits during startup, wait 90 seconds before requesting a new preview. When Studio allows only one instance, close any personal window first or enable multiple instances in Studio.
 
 ## Control the printer from the chat
 

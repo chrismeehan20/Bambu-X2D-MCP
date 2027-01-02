@@ -1,5 +1,4 @@
 """Isolated AX and WindowServer stand-ins. No calls to the user's desktop."""
-from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,10 +17,9 @@ def studio(monkeypatch):
     desk.running_app = SimpleNamespace(runningApplicationsWithBundleIdentifier_=lambda _: [running])
     w = dict(AXRole="AXWindow", AXSubrole="AXStandardWindow", AXMain=True, AXModal=False, AXMinimized=False,
              AXTitle="Review.gcode", AXDocument="file:///Example/Project%20A/Review.gcode.3mf",
-             AXSheets=[], AXEdited=False, AXCloseButton="close")
-    c = dict(AXRole="AXButton", AXSubrole="AXCloseButton", AXEnabled=True, AXWindow="document")
+             AXSheets=[], AXEdited=False)
     app = dict(AXRole="AXApplication", AXWindows=["document"])
-    attrs = {"app": app, "document": w, "close": c, "prompt": dict(AXRole="AXWindow", AXSubrole="AXDialog")}
+    attrs = {"app": app, "document": w, "close": dict(AXRole="AXButton"), "prompt": dict(AXRole="AXWindow", AXSubrole="AXDialog")}
     pressed = []
 
     def read(item, key, _):
@@ -37,17 +35,15 @@ def studio(monkeypatch):
     desk.quartz = SimpleNamespace(kCGWindowListOptionOnScreenOnly=1, kCGWindowListExcludeDesktopElements=2,
                                   kCGNullWindowID=0, CGWindowListCopyWindowInfo=lambda *_: rows)
     desk._box = lambda *_a, **_k: (10, 20, 500, 300)
-    return SimpleNamespace(desk=desk, app=app, attrs=attrs, win=w, button=c, pressed=pressed,
+    return SimpleNamespace(desk=desk, app=app, attrs=attrs, win=w, pressed=pressed,
                            running=running, row=rows[0], rows=rows)
 
 
-def test_inspect_and_close_exact_document(studio):
+def test_inspect_exact_document(studio):
     studio.rows.append({"kCGWindowOwnerPID": 8, "kCGWindowLayer": 8})
     expected = sw.inspect_window(7)
     assert expected == sw.StudioWindow("Review.gcode", False, False, Path("/Example/Project A/Review.gcode.3mf"), 8)
     assert not studio.pressed
-    sw.close_window(7, expected)
-    assert studio.pressed == [("close", "AXPress")]
 
 
 @pytest.mark.parametrize("key,value", [
@@ -55,14 +51,10 @@ def test_inspect_and_close_exact_document(studio):
     ("AXMain", False), ("AXMinimized", True), ("AXModal", True), ("AXSheets", ["save"]),
 ])
 def test_changed_or_blocked_document(studio, key, value):
-    before = sw.inspect_window(7)
     studio.win[key] = value
     studio.row["kCGWindowName"] = studio.win["AXTitle"]
     current = sw.inspect_window(7)
     assert current.modified if key in ("AXTitle", "AXEdited", "AXDocumentEdited") else current.blocked
-    for expected in (before, current):
-        with pytest.raises(ControlError):
-            sw.close_window(7, expected)
     assert not studio.pressed
 
 
@@ -82,10 +74,7 @@ def test_missing_or_ambiguous_windows_are_blocked(studio, case):
         studio.row["kCGWindowName"] = "Other"
     if case == "no ID":
         del studio.row["kCGWindowNumber"]
-    current = sw.inspect_window(7)
-    assert current.blocked
-    with pytest.raises(ControlError):
-        sw.close_window(7, current)
+    assert sw.inspect_window(7).blocked
     assert not studio.pressed
 
 
@@ -119,26 +108,9 @@ def test_uncertain_identity_raises(studio, case):
     assert not studio.pressed
 
 
-@pytest.mark.parametrize("key,value", [
-    ("AXRole", "AXGroup"), ("AXEnabled", False), ("AXWindow", "prompt"), ("AXSubrole", "AXCancelButton"),
-    ("AXHidden", True),
-])
-def test_other_controls_are_never_pressed(studio, key, value):
-    studio.button[key] = value
-    with pytest.raises(ControlError):
-        sw.close_window(7, sw.inspect_window(7))
-    assert not studio.pressed
-
-
-def test_absent_document_path_and_replaced_window(studio):
+def test_absent_document_path(studio):
     del studio.win["AXDocument"]
-    current = sw.inspect_window(7)
-    assert current.document is None
-    for old in (replace(current, window_id=4), replace(current, title="Other"),
-                replace(current, document=Path("/Example/Review.gcode.3mf"))):
-        with pytest.raises(ControlError):
-            sw.close_window(7, old)
-    assert not studio.pressed
+    assert sw.inspect_window(7).document is None
 
 
 def test_sheet_exposed_only_through_children(studio):
@@ -150,24 +122,3 @@ def test_sheet_exposed_only_through_children(studio):
     studio.win["AXChildren"].append("save")
     assert sw.inspect_window(7).blocked
     assert not studio.pressed
-
-
-def test_change_during_button_lookup(studio):
-    read = studio.desk.ax.AXUIElementCopyAttributeValue
-
-    def race(item, key, out):
-        if key == "AXEnabled":
-            studio.win["AXEdited"] = True
-        return read(item, key, out)
-
-    studio.desk.ax.AXUIElementCopyAttributeValue = race
-    with pytest.raises(ControlError):
-        sw.close_window(7, sw.inspect_window(7))
-    assert not studio.pressed
-
-
-def test_uncertain_close_never_retries(studio):
-    studio.desk.ax.AXUIElementPerformAction = lambda *args: studio.pressed.append(args) or -25204
-    with pytest.raises(ControlError):
-        sw.close_window(7, sw.inspect_window(7))
-    assert studio.pressed == [("close", "AXPress")]

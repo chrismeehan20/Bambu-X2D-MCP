@@ -412,7 +412,7 @@ def test_changes_made_while_a_question_is_open_survive(tmp_path, monkeypatch):
 def test_only_a_studio_with_this_file_confirms_it(mac, window, status):
     mac.launch_as = window
     assert mac.open()[0] == status
-    assert len(mac.launches) == 1 and not mac.loads
+    assert len(mac.launches) == 1
     assert list(mac.previews) == ([200] if status == "opened" else [])
 
 

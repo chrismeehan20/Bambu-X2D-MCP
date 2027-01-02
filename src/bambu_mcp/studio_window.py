@@ -1,4 +1,4 @@
-"""Read a single Studio process. The caller proves ownership before requesting cleanup."""
+"""Read a single Studio process without activating it or pressing anything."""
 from __future__ import annotations
 
 import time
@@ -108,50 +108,14 @@ def _inspect(desk, pid, end):
     window_id, obscured = _visible_window(desk.quartz, pid, title, bounds)
     if time.monotonic() >= end:
         raise ControlError("Studio's window check timed out.")
-    return StudioWindow(title, modified, blocked or obscured, document, window_id), w
+    return StudioWindow(title, modified, blocked or obscured, document, window_id)
 
 
 def inspect_window(pid: int) -> StudioWindow:
     """Inspect without activating Studio, pressing controls or requesting permissions."""
     try:
-        return _inspect(mac_desk.MacDesk(), pid, time.monotonic() + 5)[0]
+        return _inspect(mac_desk.MacDesk(), pid, time.monotonic() + 5)
     except ControlError:
         raise
     except Exception as exc:
         raise ControlError("Studio's document window couldn't be verified.") from exc
-
-
-def close_window(pid: int, expected: StudioWindow) -> None:
-    """Press the verified document's own close control once. The caller checks the result."""
-    if expected.modified or expected.blocked or type(expected.window_id) is not int or expected.window_id <= 0:
-        raise ControlError("Leave a changed, blocked or unverified Studio window open.")
-    try:
-        desk = mac_desk.MacDesk()
-        end = time.monotonic() + 5
-        current, window = _inspect(desk, pid, end)
-        if current != expected:
-            raise ControlError("Studio's document changed before cleanup.")
-
-        def read(element, key):
-            return desk._get(element, key, deadline=end)
-
-        button = read(window, "AXCloseButton")
-        if (button is None or desk.ax.AXUIElementGetPid(button, None) != (0, pid)
-                or read(button, "AXRole") != "AXButton" or read(button, "AXSubrole") != "AXCloseButton"
-                or read(button, "AXWindow") != window or not read(button, "AXEnabled")
-                or _optional(desk.ax, button, "AXHidden", end)):
-            raise ControlError("Studio's document close button couldn't be verified.")
-        fresh, same = _inspect(desk, pid, end)
-        if fresh != expected or same != window or read(same, "AXCloseButton") != button:
-            raise ControlError("Studio changed before the document could be closed.")
-        if desk.ax.AXUIElementSetMessagingTimeout(button, 2.) != 0:
-            raise ControlError("Could not set a timeout for the close request.")
-        try:
-            if desk.ax.AXUIElementPerformAction(button, "AXPress") != 0:
-                raise ControlError("Studio didn't confirm the close request. Check the window.")
-        finally:
-            desk.ax.AXUIElementSetMessagingTimeout(button, 0.)
-    except ControlError:
-        raise
-    except Exception as exc:
-        raise ControlError("Could not verify Studio cleanup. Check the window.") from exc

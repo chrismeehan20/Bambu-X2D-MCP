@@ -1,13 +1,15 @@
 """One private Studio preview per workspace. Callers hold the cross-client .studio-window lock.
 
-Studio retains its original command line when a second document replaces the first.
-Bind the process to its unique launch file and birth time, then independently verify
-the current document. Never adopt a window solely because its title looks familiar.
+Every preview gets its own Studio process, launched with one private file. Bind the process to that
+file and its birth time, then independently verify the document. Never adopt a window solely because
+its title looks familiar. An earlier preview can never stop a new one: close it if it is an unchanged
+slice, otherwise leave it open beside the new window.
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import subprocess
@@ -18,9 +20,19 @@ from pathlib import Path
 
 from . import mac_desk, slicer, studio_focus, studio_ui, studio_window, workspace as ws
 from .control import ControlError
+from .debuglog import log as log_mod
+
+LOAD_SECONDS = 90    # Studio shows the file name long before a large file has finished loading.
+PROMPT_SECONDS = 5   # A named dialog that stays this long is a question, not a progress window.
+STARTUP_SECONDS = 90  # Never launch twice while an earlier request may still be starting.
+_log = log_mod.getChild("studio_session")
 
 _CHANGED = "The connector preview changed or could not be verified. Leave it open to save your work, or close it and retry."
-_UNCERTAIN = "The previous Studio open is unconfirmed. Check the preview window and any prompts. No additional window was requested."
+_UNCERTAIN = "Studio hasn't shown the requested preview. Check its window and any prompts. No second launch was attempted."
+
+
+class Question(ControlError):
+    """Studio is waiting for an answer that only the user can give."""
 
 
 def _root(source: Path) -> Path:
@@ -75,10 +87,14 @@ def _stage(root, source):
     return {"file": str(target.relative_to(root)), "sha256": digest, "source": str(source)}
 
 
-def _path(root, relative):
+def _staged(root, relative):
     if not isinstance(relative, str) or not re.fullmatch(r"[0-9a-f]{32}/[^/]+\.3mf", relative):
         raise ControlError(_CHANGED)
-    path = root / relative
+    return root / relative
+
+
+def _path(root, relative):
+    path = _staged(root, relative)
     if path.is_symlink() or path.parent.is_symlink():
         raise ControlError(_CHANGED)
     return path
@@ -139,14 +155,21 @@ def _inspect(pid):
     return studio_window.inspect_window(pid)
 
 
-def _load(pid, path, expected_title):
-    return slicer._load_in_running_studio(pid, path, expected_title)
+def _mismatch(window, path) -> str:
+    """Why this window can't be used yet. Empty if it shows exactly this unchanged file without obstruction."""
+    if studio_ui._document(window.title) != studio_ui._job(path.name) or window.document not in (None, path):
+        return "Studio is showing another document."
+    if window.modified:
+        return "Studio marks the preview as edited."
+    if window.blocked:
+        return "A dialog or another window covers the preview."
+    if not window.window_id:
+        return "The preview window isn't visible on this desktop."
+    return ""
 
 
 def _matches(window, path):
-    return (not window.modified and not window.blocked and bool(window.window_id)
-            and window.document in (None, path)
-            and studio_ui._document(window.title) == studio_ui._job(path.name))
+    return not _mismatch(window, path)
 
 
 def _visible():
@@ -154,23 +177,58 @@ def _visible():
     return q.CGWindowListCopyWindowInfo(q.kCGWindowListOptionOnScreenOnly, q.kCGNullWindowID) or []
 
 
+def _dialogs(pid, rows=None) -> list[str]:
+    """Titles of the dialogs Studio is showing. Its progress window while loading a file isn't a question."""
+    titles = [row.get("kCGWindowName") or "" for row in (_visible() if rows is None else rows)
+              if row.get("kCGWindowOwnerPID") == pid and row.get("kCGWindowLayer") == 8 and row.get("kCGWindowAlpha", 1) > 0]
+    return [title for title in titles if title.strip() and not re.match(r"loading\b", title.strip(), re.I)]
+
+
+def _question(pid, title):
+    if title == studio_ui.PRESET_TITLE:
+        return studio_ui.PresetQuestion(studio_ui.Window(pid, title, 0, 0, 0, 0), None)
+    hint = (" It lists the custom filament or printer profiles in this file and asks you to confirm them."
+            if title == "Customized Preset" else "")
+    return Question(f"Studio is showing {title!r}.{hint} Answer it in Studio, then ask for a new review.")
+
+
 def _wait(pid, path):
-    end = time.monotonic() + 25
+    """Wait for a finished, unobstructed document, not just its title.
+
+    Studio puts the file name in the title bar while its Loading window is still open and may not answer
+    Accessibility until it is done. Neither is a changed document. Require two identical readings in a row.
+    """
+    end = time.monotonic() + LOAD_SECONDS
+    previous, prompt, since = None, None, 0.
+    reason = "Its window never showed the file name."
     while time.monotonic() < end:
         if _gone(pid):
             raise ControlError("Studio exited during startup. No second launch was attempted.")
-        # A process can exist well before AppKit has finished constructing its first window.
-        # Wait for the actual title before querying Studio's Accessibility hierarchy.
-        for row in _visible():
-            if row.get("kCGWindowOwnerPID") != pid:
-                continue
-            title = row.get("kCGWindowName") or ""
-            if title == studio_ui.PRESET_TITLE:
-                raise studio_ui.PresetQuestion(studio_ui.Window(pid, title, 0, 0, 0, 0), None)
-            if not row.get("kCGWindowLayer") and studio_ui._document(title) == studio_ui._job(path.name):
-                return _inspect(pid)
+        rows = [row for row in _visible() if row.get("kCGWindowOwnerPID") == pid]
+        if any(row.get("kCGWindowName") == studio_ui.PRESET_TITLE for row in rows):
+            raise _question(pid, studio_ui.PRESET_TITLE)
+        titles = _dialogs(pid, rows)
+        if titles:
+            if titles[0] != prompt:
+                prompt, since = titles[0], time.monotonic()
+            elif time.monotonic() - since >= PROMPT_SECONDS:
+                raise _question(pid, prompt)
+        else:
+            prompt = None
+        # AppKit may still be building the first window. Query Accessibility only once the title is right.
+        if any(not row.get("kCGWindowLayer") and studio_ui._document(row.get("kCGWindowName") or "") == studio_ui._job(path.name)
+               for row in rows):
+            try:
+                window = _inspect(pid)
+            except ControlError as exc:
+                previous, reason = None, str(exc)
+            else:
+                reason = _mismatch(window, path)
+                if not reason and window == previous:
+                    return window
+                previous = None if reason else window
         _pause()
-    raise ControlError(_UNCERTAIN)
+    raise ControlError(f"Studio didn't finish opening the file within {LOAD_SECONDS} seconds. {reason}".strip())
 
 
 def _owner(root, record, running):
@@ -207,13 +265,13 @@ def _adopt(root, record, current, window):
         _discard(root, old)
 
 
-def _start(root, source, running):
+def _start(root, source, running, left=()):
     if running and slicer._reuses_one_window():
         raise ControlError("Studio may be set to one instance. Close it or allow multiple instances before opening a preview.")
     current = _stage(root, source)
     path = _verified(root, current)
     state = dict(launch=current["file"], pid=None, before=[pid for pid, _ in running],
-                 window=None, current=None, candidate=current, started=time.time())
+                 window=None, current=None, candidate=current, started=time.time(), left=list(left))
     _save(root, state)  # Persist intent even if the server dies in open(1).
     try:
         _launch(path)
@@ -254,7 +312,15 @@ def _current(root, state, running, *, wake=True):
             raise
         time.sleep(.5)
         window = _inspect(pid)
+    for _ in range(12):  # A tooltip, menu or closing dialog can cover the window for a moment.
+        if not window.blocked:
+            break
+        _pause()
+        window = _inspect(pid)
     if window.modified or window.blocked:
+        titles = _dialogs(pid)
+        if titles:
+            raise _question(pid, titles[0])
         raise ControlError("The connector preview has edits or a dialog. Save or resolve it before retrying.")
     if state.get("closing"):
         raise ControlError("Studio has not closed the previous preview. Check that window before retrying.")
@@ -265,81 +331,89 @@ def _current(root, state, running, *, wake=True):
     return window
 
 
-def _retire(root, record, window):
-    """Only after a definite disabled-menu result. Never close on an uncertain file open."""
-    pid = _require_owner(root, record)
-    old = _verified(root, record["current"])
-    if not old.name.endswith(".gcode.3mf") or not _matches(window, old) or record["window"] != window.window_id:
-        raise ControlError(_CHANGED)
-    record["closing"] = True
-    _save(root, record)
-    studio_window.close_window(pid, window)
+def _quit(pid):
+    """Ask one process to quit. Studio can still show a question or refuse. Never force it."""
+    from AppKit import NSRunningApplication
+    app = NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
+    return bool(app and app.terminate())
+
+
+def _retire(root, state, running) -> bool:
+    """Close our own unchanged slice preview. An editable copy may hold the user's work, so it always stays open."""
+    window = _current(root, state, running, wake=False)  # also adopts a file that finished loading late
+    old = _verified(root, state["current"])
+    if not old.name.endswith(".gcode.3mf") or not _matches(window, old):
+        return False
+    pid = _require_owner(root, state)
+    state["closing"] = True
+    _save(root, state)
+    if not _quit(pid):
+        return False
     for _ in range(40):
-        running = slicer.studio_gui_instances()
-        if _gone(pid) and not any(p == pid or f == str(_path(root, record["launch"])) for p, f in running):
-            return running
+        if _gone(pid):
+            return True
         _pause()
-    raise ControlError("Studio has not confirmed closing its old preview. No replacement was launched.")
+    return False
+
+
+def _release(root, state, running):
+    """Make room for a new preview. Return the files still held by windows that stay open, and a note about them."""
+    launch, pid = state["launch"], state["pid"]
+    docs = [{**doc, "launch": launch} for doc in (state.get("current"), state.get("candidate")) if doc]
+    alive = any(f == str(_staged(root, launch)) for _, f in running)
+    fresh = time.time() - state["started"] < STARTUP_SECONDS
+    note = ""
+    if alive:
+        unanswered = _dialogs(pid) if pid and state.get("candidate") else []
+        if unanswered:  # A second copy of the same file would only ask the same question again.
+            raise _question(pid, unanswered[0])
+        try:
+            closed = _retire(root, state, running)
+        except ControlError as exc:
+            _log.info("pid=%s result=left_open reason=%s", pid, exc)
+            closed = False
+        if not closed:
+            note = "An earlier preview is still open in another Studio window. Close it so the old version can't be printed by mistake."
+    elif pid is None and fresh:
+        raise ControlError("Studio was asked to open a preview moments ago. Wait 90 seconds before a new request.")
+    elif pid is not None and state["window"] is None and fresh and _gone(pid):
+        raise ControlError("Studio exited before the first preview was confirmed. Wait 90 seconds before a new request.")
+    running = slicer.studio_gui_instances()
+    launched = {f for _, f in running}
+    left = []
+    for doc in [*state.get("left", []), *docs]:
+        if str(root / doc["launch"]) in launched:
+            left.append(doc)
+        else:
+            _discard(root, doc)
+    return running, left, note
 
 
 def _open(root, source):
     state = _read(root)
-    running = slicer.studio_gui_instances()
-    owned = [p for p, f in running if f and Path(f).is_relative_to(root)]
-    if len(owned) > 1 or (owned and not state):
-        raise ControlError(_UNCERTAIN)
-    if state and not owned:
-        if state["pid"] is None:
-            if running or time.time() - state["started"] < 90:
-                raise ControlError(_UNCERTAIN)
-        elif any(p == state["pid"] for p, _ in running) or not _gone(state["pid"]):
-            raise ControlError(_CHANGED)
-        elif state["window"] is None and time.time() - state["started"] < 90:
-            raise ControlError("Studio exited before the first preview was confirmed. Wait 90 seconds before a new request.")
-        for obsolete in (state["current"], state["candidate"]):
-            if obsolete:
-                _discard(root, obsolete)
-        (root / "window.json").unlink()
-        state = None
-    if not state:
-        return _start(root, source, running)
-
-    window = _current(root, state, running)
-    pid = state["pid"]
-    studio_focus.track_preview(pid)
-    candidate = _stage(root, source)
-    target = _verified(root, candidate)
-    state["candidate"] = candidate
-    _save(root, state)
-    _require_owner(root, state)
-    outcome = _load(pid, target, window.title)
-    status, _, detail = outcome.partition(":")
-    if status == "loaded":
-        _adopt(root, state, candidate, _wait(pid, target))
-        return "loaded", "Reused the verified connector preview."
-    if status == "blocked":
-        # Blocked is a definite pre-handoff refusal. Errors after input stay pending.
-        state["candidate"] = None
-        _save(root, state)
-        _discard(root, candidate)
-        if detail == "The Open Project menu is disabled" and not slicer._reuses_one_window():
-            running = _retire(root, state, window)
-            _discard(root, state["current"])
-            return _start(root, source, running)
-    if status == "needs_answer":
-        return status, detail.strip()
-    raise ControlError((detail.strip() or "Studio did not confirm the new preview.") + " No extra window was opened.")
+    running, left, note = slicer.studio_gui_instances(), [], ""
+    if state:
+        running, left, note = _release(root, state, running)
+    status, detail = _start(root, source, running, left)
+    return status, " ".join(filter(None, (detail, note)))
 
 
 def open_review(source: Path) -> tuple[str, str]:
+    began = time.monotonic()
     try:
-        return _open(_root(source), source)
+        status, detail = _open(_root(source), source)
     except studio_ui.PresetQuestion:
+        _log.info("file=%s result=preset_question elapsed=%.1fs", source.name, time.monotonic() - began)
         raise
+    except Question as exc:
+        status, detail = "needs_answer", str(exc)
     except ControlError as exc:
-        return "blocked", str(exc)
+        status, detail = "blocked", str(exc)
     except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as exc:
-        return "blocked", f"Could not verify the Studio preview ({type(exc).__name__}). Check Studio before retrying."
+        status, detail = "blocked", f"Could not verify the Studio preview ({type(exc).__name__}). Check Studio before retrying."
+    _log.log(logging.INFO if status == "opened" else logging.WARNING, "file=%s result=%s elapsed=%.1fs detail=%s",
+             source.name, status, time.monotonic() - began, detail)
+    return status, detail
 
 
 def verify_copy(source: Path, pid: int | None, digest: str, *, inspect=False) -> int:

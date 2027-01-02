@@ -193,7 +193,7 @@ def test_an_unrelated_process_does_not_confirm_studio_opened_my_file(mac):
     mac.launch_as = "/unrelated.3mf"
     assert mac.open()[0] == "blocked"
     assert mac.windows == [(100, None), (200, "/unrelated.3mf")]
-    assert len(mac.launches) == 1 and not mac.loads and not mac.previews
+    assert len(mac.launches) == 1 and not mac.previews
 
 
 def test_petg_undo_cannot_be_marked_ready_through_external_inspection(studio, models, monkeypatch):
