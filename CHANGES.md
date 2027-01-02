@@ -1,5 +1,13 @@
 # Bambu X2D MCP changes
 
+## 0.3.7
+
+- Wait until Studio has finished loading a preview. Studio shows the file name in its title bar while its Loading window is still open. Earlier versions looked once at that moment and stopped with "The connector preview changed or could not be verified", mostly with larger files. The connector now keeps checking for up to 90 seconds and needs two identical readings.
+- Open every preview in a new Studio window instead of driving File > Open Project in the existing one. That route depended on focus, the file chooser and prompts it could not see, and could run into a two-minute timeout.
+- Quit the previous preview first if it is an unchanged slice. An editable copy, an edited window or one that is frozen or asking something stays open, and the result says so. It can no longer stop a new preview. The connector still never force-quits Studio.
+- Name the dialog Studio is waiting on within seconds, for example "Customized Preset" for a file with your own filament profiles. After you answer it, a new print review resumes the same copy.
+- Log the result, duration and reason of every attempt to open a preview.
+
 ## 0.3.6
 
 - Read Studio's Configuration update prompt when macOS is in dark mode, so `studio_preset_update` can show the version and notes and press the approved button. Studio swaps the light and dark colors of this prompt there, and earlier versions refused it without clicking.

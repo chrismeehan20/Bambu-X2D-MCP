@@ -8,7 +8,7 @@ from xml.etree import ElementTree as ET
 
 import pytest
 
-from bambu_mcp import preflight, setup_cli, slicer
+from bambu_mcp import preflight, setup_cli
 from bambu_mcp import threemf as mf
 from test_x2d_regressions import api, make_project
 from test_x2d_studio_regressions import PETG, PLA, create, studio
@@ -135,20 +135,6 @@ def test_colour_matters_only_where_it_changes_the_print():
     assert any("Purge" in u for u in match([NEED, second], [grey, red])[2])
     short = {**SPOOL, "remaining_grams": 3}
     assert any("only about 3 g" in u for u in match([NEED], [short, red])[2])
-
-
-# ---------------------------------------------------------------- opening files in Studio
-def test_the_open_script_cleans_up_only_after_itself():
-    script = slicer._LOAD_SCRIPT
-    body = script[script.index("on loadProject("):]
-    before, after = body.split("click itemToOpen", 1)
-    assert "chooser " not in re.findall(r'return "([^"]*)', before)  # nothing of ours is open yet
-    entry = after[after.index("-- The path field must belong"):after.index("-- Confirm the project really loaded")]
-    returns = re.findall(r'return "([^"]*)', entry)
-    assert len(returns) > 10 and all(r.startswith("chooser ") for r in returns)
-    assert body.index('starts with "* " then return "blocked:') < body.index("click itemToOpen")  # unsaved work is safe
-    assert script.count("closeOurChooser(p)") == 2  # its definition and one call, for our own chooser
-    assert 'if t starts with "* "' in script
 
 
 # ---------------------------------------------------------------- setup
